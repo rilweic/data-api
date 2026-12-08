@@ -1,0 +1,9 @@
+{
+  "name": "data-api-frontend",
+  "private": true,
+  "scripts": {
+    "dev:console": "pnpm --filter @data-api/console dev",
+    "dev:portal": "pnpm --filter @data-api/portal dev",
+    "build": "pnpm -r build"
+  }
+}

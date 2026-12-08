@@ -1,0 +1,84 @@
+<assembly xmlns="http://maven.apache.org/ASSEMBLY/2.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/ASSEMBLY/2.2.0 http://maven.apache.org/xsd/assembly-2.2.0.xsd">
+    <id>dist</id>
+    <formats>
+        <format>tar.gz</format>
+        <format>dir</format>
+    </formats>
+    <includeBaseDirectory>true</includeBaseDirectory>
+
+    <files>
+        <!-- Spring Boot executable fat JARs -->
+        <file>
+            <source>${project.basedir}/../data-api-control-plane/target/data-api-control-plane-${project.version}.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <destName>data-api-control-plane.jar</destName>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../data-api-data-plane/target/data-api-data-plane-${project.version}.jar</source>
+            <outputDirectory>lib</outputDirectory>
+            <destName>data-api-data-plane.jar</destName>
+            <fileMode>0644</fileMode>
+        </file>
+        <!-- Externalized default configs -->
+        <file>
+            <source>${project.basedir}/../data-api-control-plane/src/main/resources/application.yml</source>
+            <outputDirectory>conf</outputDirectory>
+            <destName>control-plane.yml</destName>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../data-api-data-plane/src/main/resources/application.yml</source>
+            <outputDirectory>conf</outputDirectory>
+            <destName>data-plane.yml</destName>
+            <fileMode>0644</fileMode>
+        </file>
+        <!-- Documentation -->
+        <file>
+            <source>${project.basedir}/../../README.md</source>
+            <outputDirectory>.</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../../CONTEXT.md</source>
+            <outputDirectory>docs</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+        <file>
+            <source>${project.basedir}/../../docs/architecture.md</source>
+            <outputDirectory>docs</outputDirectory>
+            <fileMode>0644</fileMode>
+        </file>
+    </files>
+
+    <fileSets>
+        <!-- Lifecycle shell scripts with executable bits and Unix LF -->
+        <fileSet>
+            <directory>${project.basedir}/src/main/bin</directory>
+            <outputDirectory>bin</outputDirectory>
+            <fileMode>0755</fileMode>
+            <lineEnding>unix</lineEnding>
+        </fileSet>
+        <!-- Extra conf files (e.g., nginx-example.conf) -->
+        <fileSet>
+            <directory>${project.basedir}/src/main/conf</directory>
+            <outputDirectory>conf</outputDirectory>
+            <fileMode>0644</fileMode>
+            <lineEnding>unix</lineEnding>
+        </fileSet>
+        <!-- Built Vue 3 Ant Design Console UI -->
+        <fileSet>
+            <directory>${project.basedir}/../../frontend/apps/console/dist</directory>
+            <outputDirectory>ui/console</outputDirectory>
+            <fileMode>0644</fileMode>
+        </fileSet>
+        <!-- Built Vue 3 Ant Design Developer Portal UI -->
+        <fileSet>
+            <directory>${project.basedir}/../../frontend/apps/portal/dist</directory>
+            <outputDirectory>ui/portal</outputDirectory>
+            <fileMode>0644</fileMode>
+        </fileSet>
+    </fileSets>
+</assembly>

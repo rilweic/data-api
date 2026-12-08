@@ -1,0 +1,83 @@
+package com.dataapi.controlplane.web;
+
+import cn.dev33.satoken.stp.StpUtil;
+import com.dataapi.common.model.ApiResponse;
+import com.dataapi.controlplane.service.DatasourceService;
+import com.dataapi.datasource.model.DatasourceModels.BudgetConfig;
+import com.dataapi.datasource.model.DatasourceModels.EndpointConfig;
+import com.dataapi.domain.entity.DatasourceEntity;
+import com.dataapi.domain.entity.PhysicalEndpoint;
+import lombok.Data;
+import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/console-api/v1")
+@RequiredArgsConstructor
+public class ConsoleDatasourceController {
+
+    private final DatasourceService datasourceService;
+
+    @Data
+    public static class CreateDatasourceReq {
+        private Long workspaceId;
+        private String code;
+        private String name;
+        private String type;
+        private EndpointConfig endpointConfig;
+        private String username;
+        private String password;
+        private List<String> allowedDatasets;
+        private BudgetConfig budgetConfig;
+    }
+
+    @Data
+    public static class UpdateDatasourceReq {
+        private String name;
+        private EndpointConfig endpointConfig;
+        private String username;
+        private String password;
+        private List<String> allowedDatasets;
+        private BudgetConfig budgetConfig;
+    }
+
+    @GetMapping("/physical-endpoints")
+    public ApiResponse<List<PhysicalEndpoint>> listPhysicalEndpoints() {
+        StpUtil.checkLogin();
+        return ApiResponse.ok(UUID.randomUUID().toString(), datasourceService.listPhysicalEndpoints());
+    }
+
+    @GetMapping("/workspaces/{workspaceId}/datasources")
+    public ApiResponse<List<DatasourceEntity>> listDatasources(@PathVariable Long workspaceId) {
+        StpUtil.checkLogin();
+        List<DatasourceEntity> list = datasourceService.listByWorkspace(workspaceId);
+        // Never leak ciphertext to UI
+        list.forEach(ds -> ds.setSecretCiphertext(null));
+        return ApiResponse.ok(UUID.randomUUID().toString(), list);
+    }
+
+    @PostMapping("/datasources")
+    public ApiResponse<DatasourceEntity> createDatasource(@RequestBody CreateDatasourceReq req) {
+        long operatorId = StpUtil.getLoginIdAsLong();
+        DatasourceEntity created = datasourceService.create(
+                req.getWorkspaceId(), req.getCode(), req.getName(), req.getType(),
+                req.getEndpointConfig(), req.getUsername(), req.getPassword(),
+                req.getAllowedDatasets(), req.getBudgetConfig(), operatorId);
+        created.setSecretCiphertext(null);
+        return ApiResponse.ok(UUID.randomUUID().toString(), created);
+    }
+
+    @PutMapping("/datasources/{id}")
+    public ApiResponse<DatasourceEntity> updateDatasource(@PathVariable Long id,
+                                                          @RequestBody UpdateDatasourceReq req) {
+        StpUtil.checkLogin();
+        DatasourceEntity updated = datasourceService.update(
+                id, req.getName(), req.getEndpointConfig(), req.getUsername(),
+                req.getPassword(), req.getAllowedDatasets(), req.getBudgetConfig());
+        updated.setSecretCiphertext(null);
+        return ApiResponse.ok(UUID.randomUUID().toString(), updated);
+    }
+}

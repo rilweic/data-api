@@ -1,0 +1,21 @@
+# Maven / Java
+target/
+*.class
+*.jar
+*.war
+.idea/
+*.iml
+
+# Node / Frontend
+node_modules/
+.pnpm-store/
+dist/
+.vite/
+*.local
+
+# OS, Runtime & Logs
+.DS_Store
+*.log
+*.pid
+logs/
+run/

@@ -1,0 +1,64 @@
+server:
+  port: ${CONTROL_PLANE_PORT:8080}
+
+spring:
+  application:
+    name: data-api-control-plane
+  datasource:
+    url: jdbc:mysql://${DATA_API_MYSQL_HOST:127.0.0.1}:${DATA_API_MYSQL_PORT:13306}/${DATA_API_MYSQL_DB:data_api_platform}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&createDatabaseIfNotExist=true
+    username: ${DATA_API_MYSQL_USER:root}
+    password: ${DATA_API_MYSQL_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  data:
+    redis:
+      host: ${DATA_API_REDIS_HOST:127.0.0.1}
+      port: ${DATA_API_REDIS_PORT:6379}
+      password: ${DATA_API_REDIS_PASSWORD:}
+      database: ${DATA_API_REDIS_DB:0}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+sa-token:
+  token-name: Authorization
+  token-prefix: Bearer
+  timeout: 86400
+  active-timeout: -1
+  is-concurrent: true
+  is-share: false
+  token-style: uuid
+
+data-api:
+  security:
+    # 32-byte Base64 AES-256-GCM master key (override via env in production!)
+    aes-master-key-base64: ${DATA_API_AES_MASTER_KEY:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+    aes-key-version: ${DATA_API_AES_KEY_VERSION:v1}
+    jwt-secret: ${DATA_API_JWT_SECRET:data-api-platform-dev-jwt-secret-key-at-least-32-bytes-long}
+  sync:
+    redis-channel: dataapi:sync:events
+  dry-run:
+    max-timeout-ms: 5000
+    max-rows: 100
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
