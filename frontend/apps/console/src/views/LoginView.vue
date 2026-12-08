@@ -3,9 +3,11 @@ import { ElMessage } from 'element-plus'
 import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { consoleApi } from '@/api'
+import { useSessionStore } from '@/stores/session'
 
 const route = useRoute()
 const router = useRouter()
+const session = useSessionStore()
 const loading = ref(false)
 const form = reactive({ username: 'admin', password: '' })
 
@@ -13,9 +15,12 @@ async function submit() {
   loading.value = true
   try {
     const { data } = await consoleApi.post('/auth/login', form)
+    session.clear()
     localStorage.setItem('data_api_console_token', data.data.token)
+    await session.load()
     ElMessage.success('登录成功')
-    router.replace((route.query.redirect as string) || '/dashboard')
+    const fallback = session.currentWorkspaceId ? '/dashboard' : '/catalog'
+    router.replace((route.query.redirect as string) || fallback)
   } finally {
     loading.value = false
   }
@@ -27,8 +32,8 @@ async function submit() {
     <el-card class="login-card" shadow="never">
       <div class="login-head">
         <span class="badge">DATA API</span>
-        <h2>数据服务平台 · 研发管理台</h2>
-        <p>企业级只读数据服务网关（MySQL / Elasticsearch）</p>
+        <h2>数据服务平台</h2>
+        <p>统一数据服务管理与开发者门户（MySQL / Elasticsearch）</p>
       </div>
       <el-form :model="form" label-position="top" @submit.prevent="submit">
         <el-form-item label="账号">
@@ -38,7 +43,7 @@ async function submit() {
           <el-input v-model="form.password" type="password" show-password placeholder="请输入密码" size="large" />
         </el-form-item>
         <el-button type="primary" native-type="submit" :loading="loading" size="large" style="width: 100%; margin-top: 8px">
-          登录控制台
+          登录数据服务平台
         </el-button>
       </el-form>
     </el-card>

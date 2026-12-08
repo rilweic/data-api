@@ -1,14 +1,48 @@
 <script setup lang="ts">
 import type { ObservabilityOverview, PhysicalEndpoint } from '@data-api/shared'
-import * as echarts from 'echarts'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import * as echarts from 'echarts/core'
+import { BarChart, LineChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { consoleApi } from '@/api'
+import { useSessionStore } from '@/stores/session'
 
+const session = useSessionStore()
 const endpoints = ref<PhysicalEndpoint[]>([])
 const overview = ref<ObservabilityOverview | null>(null)
 const loading = ref(false)
 const chartEl = ref<HTMLDivElement | null>(null)
+echarts.use([BarChart, LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 let chartInstance: echarts.ECharts | null = null
+const editingEndpoint = ref<PhysicalEndpoint | null>(null)
+const endpointForm = reactive({
+  maxClusterConcurrent: 40, maxClusterQps: 500, dryRunMaxConcurrent: 4,
+  maxQueryExecutionMs: 30000, status: 'ENABLED',
+})
+
+function editEndpoint(endpoint: PhysicalEndpoint) {
+  editingEndpoint.value = endpoint
+  Object.assign(endpointForm, {
+    maxClusterConcurrent: endpoint.maxClusterConcurrent,
+    maxClusterQps: endpoint.maxClusterQps,
+    dryRunMaxConcurrent: endpoint.dryRunMaxConcurrent,
+    maxQueryExecutionMs: endpoint.maxQueryExecutionMs,
+    status: endpoint.status,
+  })
+}
+
+async function saveEndpoint() {
+  if (!editingEndpoint.value) return
+  if (endpointForm.status === 'DISABLED') {
+    await ElMessageBox.confirm('停用后新查询会被拒绝，确定继续吗？', '停用 Physical Endpoint', { type: 'warning' })
+  }
+  await consoleApi.put(`/v1/physical-endpoints/${editingEndpoint.value.id}`, endpointForm)
+  ElMessage.success('Physical Endpoint 保护参数已保存')
+  editingEndpoint.value = null
+  await load()
+}
 
 function renderChart(data: ObservabilityOverview) {
   if (!chartEl.value) return
@@ -35,11 +69,12 @@ function renderChart(data: ObservabilityOverview) {
 }
 
 async function load() {
+  if (!session.currentWorkspaceId) return
   loading.value = true
   try {
     const [peRes, ovRes] = await Promise.all([
-      consoleApi.get('/v1/physical-endpoints'),
-      consoleApi.get('/v1/observability/overview'),
+      consoleApi.get('/v1/physical-endpoints', { params: { workspaceId: session.currentWorkspaceId } }),
+      consoleApi.get('/v1/observability/overview', { params: { workspaceId: session.currentWorkspaceId } }),
     ])
     endpoints.value = peRes.data.data || []
     overview.value = ovRes.data.data
@@ -49,8 +84,15 @@ async function load() {
   }
 }
 
-onMounted(load)
-onBeforeUnmount(() => chartInstance?.dispose())
+const refreshTimer = window.setInterval(load, 60000)
+const resizeChart = () => chartInstance?.resize()
+window.addEventListener('resize', resizeChart)
+watch(() => session.currentWorkspaceId, load, { immediate: true })
+onBeforeUnmount(() => {
+  window.clearInterval(refreshTimer)
+  window.removeEventListener('resize', resizeChart)
+  chartInstance?.dispose()
+})
 </script>
 
 <template>
@@ -119,7 +161,20 @@ onBeforeUnmount(() => chartInstance?.dispose())
         <el-table-column prop="maxClusterQps" label="集群 QPS 天花板" width="140" />
         <el-table-column prop="dryRunMaxConcurrent" label="Dry-Run 子上限" width="140" />
         <el-table-column prop="maxQueryExecutionMs" label="源端执行上限 (ms)" width="160" />
+        <el-table-column prop="status" label="状态" width="100" />
+        <el-table-column v-if="session.isSuperAdmin" label="操作" width="90">
+          <template #default="{ row }"><el-button link type="primary" @click="editEndpoint(row)">调整</el-button></template>
+        </el-table-column>
       </el-table>
+      <el-form v-if="editingEndpoint && session.isSuperAdmin" :model="endpointForm" inline style="margin-top: 16px">
+        <el-form-item label="硬并发"><el-input-number v-model="endpointForm.maxClusterConcurrent" :min="1" /></el-form-item>
+        <el-form-item label="QPS"><el-input-number v-model="endpointForm.maxClusterQps" :min="1" /></el-form-item>
+        <el-form-item label="Dry-Run 并发"><el-input-number v-model="endpointForm.dryRunMaxConcurrent" :min="1" /></el-form-item>
+        <el-form-item label="源端上限(ms)"><el-input-number v-model="endpointForm.maxQueryExecutionMs" :min="1000" /></el-form-item>
+        <el-form-item label="状态"><el-select v-model="endpointForm.status" style="width: 130px"><el-option value="ENABLED" /><el-option value="DISABLED" /></el-select></el-form-item>
+        <el-button type="primary" @click="saveEndpoint">保存</el-button>
+        <el-button @click="editingEndpoint = null">取消</el-button>
+      </el-form>
     </el-card>
   </div>
 </template>

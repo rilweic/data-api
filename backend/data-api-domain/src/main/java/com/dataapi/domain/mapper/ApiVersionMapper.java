@@ -9,7 +9,10 @@ import org.apache.ibatis.annotations.Select;
 @Mapper
 public interface ApiVersionMapper extends BaseMapper<ApiVersion> {
 
+    @Select("SELECT * FROM api_version WHERE id = #{id} AND deleted = 0 FOR UPDATE")
+    ApiVersion selectByIdForUpdate(@Param("id") Long id);
+
     @Select("SELECT COUNT(1) FROM api_version WHERE datasource_id = #{datasourceId} " +
-            "AND status IN ('PUBLISHED', 'DEPRECATED') AND deleted = 0")
-    long countActivePublishedByDatasource(@Param("datasourceId") Long datasourceId);
+            "AND status IN ('PUBLISHED', 'DEPRECATED', 'OFFLINE') AND deleted = 0")
+    long countFreezeReferencedByDatasource(@Param("datasourceId") Long datasourceId);
 }

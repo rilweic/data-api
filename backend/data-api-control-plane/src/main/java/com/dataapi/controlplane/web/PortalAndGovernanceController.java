@@ -83,6 +83,14 @@ public class PortalAndGovernanceController {
 
     // --- Portal App & Credential APIs (strict Portal session + Consumer App ownership check) ---
 
+    @GetMapping("/console-api/v1/consumer-apps")
+    public ApiResponse<List<ConsumerApp>> listConsoleApps(@RequestParam(required = false) Long workspaceId) {
+        SysUser user = authz.requireConsoleUser();
+        var allowedWorkspaceIds = authz.resolveAuthorizedWorkspaceIds(user, workspaceId);
+        return ApiResponse.ok(UUID.randomUUID().toString(),
+                appService.listAppsForWorkspaces(allowedWorkspaceIds));
+    }
+
     @GetMapping("/portal-api/v1/apps")
     public ApiResponse<List<ConsumerApp>> listApps() {
         SysUser user = authz.requirePortalUser();
@@ -148,6 +156,14 @@ public class PortalAndGovernanceController {
                         Boolean.TRUE.equals(req.getUnlimitedDailyQuota()),
                         Boolean.TRUE.equals(req.getUnlimitedMonthlyQuota()),
                         req.getQuotaMode(), req.getComment(), approver.getId()));
+    }
+
+    @PostMapping("/console-api/v1/subscriptions/{id}/reject")
+    public ApiResponse<Subscription> rejectSubscription(@PathVariable Long id,
+                                                        @RequestParam(required = false) String comment) {
+        SysUser approver = authz.requireSubscriptionApprover(id);
+        return ApiResponse.ok(UUID.randomUUID().toString(),
+                subscriptionService.reject(id, comment, approver.getId()));
     }
 
     @PostMapping("/console-api/v1/subscriptions/{id}/revoke")

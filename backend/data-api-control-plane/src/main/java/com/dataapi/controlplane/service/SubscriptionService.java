@@ -89,6 +89,12 @@ public class SubscriptionService {
             throw new BusinessException(ErrorCode.PARAM_INVALID, "Only PUBLISHED API Versions can be subscribed");
         }
         DataApi api = dataApiMapper.selectById(ver.getApiId());
+        Long existing = subscriptionMapper.selectCount(new LambdaQueryWrapper<Subscription>()
+                .eq(Subscription::getAppId, appId).eq(Subscription::getApiVersionId, apiVersionId));
+        if (existing != null && existing > 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "This Consumer App already has a Subscription for the selected API Version");
+        }
 
         Subscription sub = new Subscription();
         sub.setAppId(appId);
@@ -162,6 +168,20 @@ public class SubscriptionService {
 
         syncPublisher.recordAndSchedulePublish("SUBSCRIPTION", sub.getId(), "UPSERT");
         return subscriptionMapper.selectById(subscriptionId);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Subscription reject(Long subscriptionId, String comment, Long approverId) {
+        Subscription sub = subscriptionMapper.selectById(subscriptionId);
+        if (sub == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Subscription not found");
+        if (!"PENDING".equals(sub.getStatus())) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "Only PENDING subscriptions can be rejected");
+        }
+        sub.setStatus("REJECTED");
+        sub.setApproverId(approverId);
+        sub.setApprovalComment(comment);
+        subscriptionMapper.updateById(sub);
+        return sub;
     }
 
     @Transactional(rollbackFor = Exception.class)

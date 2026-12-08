@@ -1,0 +1,23 @@
+# Development hot-reload profile (activated via --spring.profiles.active=dev).
+# Contains NO secrets or default passwords — required keys still come from environment variables.
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 6
+      minimum-idle: 1
+  devtools:
+    restart:
+      enabled: true
+      poll-interval: 1s
+      quiet-period: 400ms
+      additional-paths:
+        - backend/data-api-common/target/classes
+        - backend/data-api-domain/target/classes
+        - backend/data-api-datasource/target/classes
+        - backend/data-api-governance/target/classes
+        - ../data-api-common/target/classes
+        - ../data-api-domain/target/classes
+        - ../data-api-datasource/target/classes
+        - ../data-api-governance/target/classes
+    livereload:
+      enabled: false

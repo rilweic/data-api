@@ -6,6 +6,7 @@
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./element-plus": "./src/element-plus.ts",
     "./styles/ant-theme.css": "./src/styles/ant-theme.css"
   },
   "dependencies": {

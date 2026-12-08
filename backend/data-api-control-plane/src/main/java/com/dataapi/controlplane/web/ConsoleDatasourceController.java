@@ -13,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -22,6 +23,15 @@ public class ConsoleDatasourceController {
 
     private final DatasourceService datasourceService;
     private final AuthorizationService authz;
+
+    @Data
+    public static class UpdatePhysicalEndpointReq {
+        private Integer maxClusterConcurrent;
+        private Integer maxClusterQps;
+        private Integer dryRunMaxConcurrent;
+        private Integer maxQueryExecutionMs;
+        private String status;
+    }
 
     @Data
     public static class CreateDatasourceReq {
@@ -47,9 +57,20 @@ public class ConsoleDatasourceController {
     }
 
     @GetMapping("/physical-endpoints")
-    public ApiResponse<List<PhysicalEndpoint>> listPhysicalEndpoints() {
-        authz.requireConsoleUser();
-        return ApiResponse.ok(UUID.randomUUID().toString(), datasourceService.listPhysicalEndpoints());
+    public ApiResponse<List<PhysicalEndpoint>> listPhysicalEndpoints(@RequestParam(required = false) Long workspaceId) {
+        SysUser user = authz.requireConsoleUser();
+        Set<Long> allowedWorkspaceIds = authz.resolveAuthorizedWorkspaceIds(user, workspaceId);
+        return ApiResponse.ok(UUID.randomUUID().toString(),
+                datasourceService.listPhysicalEndpoints(allowedWorkspaceIds));
+    }
+
+    @PutMapping("/physical-endpoints/{id}")
+    public ApiResponse<PhysicalEndpoint> updatePhysicalEndpoint(@PathVariable Long id,
+                                                                @RequestBody UpdatePhysicalEndpointReq req) {
+        authz.requireSuperAdminConsole();
+        return ApiResponse.ok(UUID.randomUUID().toString(), datasourceService.updatePhysicalEndpoint(
+                id, req.getMaxClusterConcurrent(), req.getMaxClusterQps(), req.getDryRunMaxConcurrent(),
+                req.getMaxQueryExecutionMs(), req.getStatus()));
     }
 
     @GetMapping("/workspaces/{workspaceId}/datasources")
@@ -69,6 +90,12 @@ public class ConsoleDatasourceController {
                 req.getAllowedDatasets(), req.getBudgetConfig(), user.getId());
         created.setSecretCiphertext(null);
         return ApiResponse.ok(UUID.randomUUID().toString(), created);
+    }
+
+    @PostMapping("/datasources/{id}/status/{status}")
+    public ApiResponse<DatasourceEntity> updateDatasourceStatus(@PathVariable Long id, @PathVariable String status) {
+        authz.requireDatasourceRole(id, AuthorizationService.ADMIN_ONLY);
+        return ApiResponse.ok(UUID.randomUUID().toString(), datasourceService.updateStatus(id, status));
     }
 
     @PutMapping("/datasources/{id}")

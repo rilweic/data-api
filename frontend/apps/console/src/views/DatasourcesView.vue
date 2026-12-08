@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import type { DatasourceItem } from '@data-api/shared'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import { consoleApi } from '@/api'
+import { useSessionStore } from '@/stores/session'
 
+const session = useSessionStore()
 const list = ref<DatasourceItem[]>([])
+const datasets = ref<{ id: number; datasetName: string; datasetType: string }[]>([])
+const selectedDatasetToAdd = ref('')
+const dirty = ref(false)
+const restoring = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const syncing = ref(false)
@@ -51,7 +58,21 @@ function parseJsonSafe<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
-function resetToCreate() {
+async function confirmDiscard() {
+  if (!dirty.value) return true
+  try {
+    await ElMessageBox.confirm('当前修改尚未保存，确定放弃吗？', '未保存的修改', {
+      type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '继续编辑',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function resetToCreate() {
+  if (!(await confirmDiscard())) return
+  restoring.value = true
   mode.value = 'create'
   selectedId.value = null
   form.code = ''
@@ -66,9 +87,22 @@ function resetToCreate() {
   form.allowedDatasets = []
   form.clusterMaxConcurrent = 20
   newDatasetInput.value = ''
+  form.workspaceId = session.currentWorkspaceId || 1
+  datasets.value = []
+  dirty.value = false
+  await nextTick()
+  restoring.value = false
 }
 
-function selectDatasource(ds: DatasourceItem) {
+async function loadDatasets(id: number) {
+  const { data } = await consoleApi.get(`/v1/datasources/${id}/datasets`)
+  datasets.value = data.data || []
+}
+
+async function selectDatasource(ds: DatasourceItem) {
+  if (mode.value === 'edit' && selectedId.value === ds.id) return
+  if (!(await confirmDiscard())) return
+  restoring.value = true
   mode.value = 'edit'
   selectedId.value = ds.id
   form.code = ds.code
@@ -85,6 +119,10 @@ function selectDatasource(ds: DatasourceItem) {
   const budget = parseJsonSafe<{ clusterMaxConcurrent?: number }>(ds.budgetConfig, {})
   form.clusterMaxConcurrent = budget.clusterMaxConcurrent || 20
   newDatasetInput.value = ''
+  dirty.value = false
+  await loadDatasets(ds.id)
+  await nextTick()
+  restoring.value = false
 }
 
 function addDatasetTag() {
@@ -100,14 +138,26 @@ function addDatasetTag() {
   newDatasetInput.value = ''
 }
 
+function addSelectedDataset() {
+  if (!selectedDatasetToAdd.value) return
+  if (!form.allowedDatasets.includes(selectedDatasetToAdd.value)) {
+    form.allowedDatasets.push(selectedDatasetToAdd.value)
+  }
+  selectedDatasetToAdd.value = ''
+}
+
 function removeDatasetTag(tag: string) {
   form.allowedDatasets = form.allowedDatasets.filter((t) => t !== tag)
 }
 
 async function load() {
+  if (!session.currentWorkspaceId) {
+    list.value = []
+    return
+  }
   loading.value = true
   try {
-    const { data } = await consoleApi.get('/v1/workspaces/1/datasources')
+    const { data } = await consoleApi.get(`/v1/workspaces/${session.currentWorkspaceId}/datasources`)
     list.value = data.data || []
     if (selectedId.value) {
       const still = list.value.find((d) => d.id === selectedId.value)
@@ -122,6 +172,25 @@ async function load() {
 
 async function submitForm() {
   if (newDatasetInput.value.trim()) addDatasetTag()
+  if (!form.code.trim() || !form.name.trim() || !form.allowedDatasets.length) {
+    ElMessage.warning('请填写编码、名称，并至少添加一个 Dataset 白名单')
+    return
+  }
+  if (mode.value === 'create' && !form.password) {
+    ElMessage.warning('创建数据源时必须输入只读账号密码')
+    return
+  }
+  if (mode.value === 'edit' && selectedDatasource.value) {
+    const oldAllowed = parseJsonSafe<string[]>(selectedDatasource.value.allowedDatasets, [])
+    const removed = oldAllowed.filter((item) => !form.allowedDatasets.includes(item))
+    if (removed.length) {
+      await ElMessageBox.confirm(
+        `将移除 ${removed.join('、')}。保存后相关缓存立即失效，越白名单请求会被拒绝。`,
+        '确认收紧数据范围',
+        { type: 'warning', confirmButtonText: '确认收紧并保存', cancelButtonText: '取消' },
+      )
+    }
+  }
   saving.value = true
   try {
     const endpointConfig =
@@ -148,6 +217,7 @@ async function submitForm() {
         budgetConfig,
       })
       ElMessage.success('数据源已创建并同步至数据面')
+      dirty.value = false
       await load()
       if (data.data?.id) {
         const created = list.value.find((d) => d.id === data.data.id)
@@ -163,6 +233,7 @@ async function submitForm() {
         budgetConfig,
       })
       ElMessage.success('数据源配置已保存并热同步')
+      dirty.value = false
       await load()
     }
   } finally {
@@ -182,12 +253,35 @@ async function syncMetadata() {
       ElMessage.success(`同步完成（${report.syncedDatasets} 个数据集），未发现 Schema 漂移`)
     }
     await load()
+    await loadDatasets(selectedDatasource.value.id)
   } finally {
     syncing.value = false
   }
 }
 
-onMounted(load)
+async function toggleStatus() {
+  if (!selectedDatasource.value) return
+  const target = selectedDatasource.value.status === 'ENABLED' ? 'DISABLED' : 'ENABLED'
+  await ElMessageBox.confirm(
+    target === 'DISABLED' ? '停用后，该数据源的所有线上查询都会被拒绝。确定继续吗？' : '确定启用该数据源吗？',
+    target === 'DISABLED' ? '停用数据源' : '启用数据源',
+    { type: 'warning' },
+  )
+  await consoleApi.post(`/v1/datasources/${selectedDatasource.value.id}/status/${target}`)
+  ElMessage.success(target === 'ENABLED' ? '数据源已启用' : '数据源已停用')
+  await load()
+}
+
+watch(() => session.currentWorkspaceId, async () => {
+  selectedId.value = null
+  mode.value = 'create'
+  dirty.value = false
+  await load()
+}, { immediate: true })
+watch(form, () => {
+  if (!restoring.value) dirty.value = true
+}, { deep: true })
+onBeforeRouteLeave(() => confirmDiscard())
 </script>
 
 <template>
@@ -197,7 +291,7 @@ onMounted(load)
       <template #header>
         <div class="pane-head">
           <span class="pane-title">数据源目录 ({{ list.length }})</span>
-          <el-button type="primary" size="small" :icon="Plus" @click="resetToCreate">新建数据源</el-button>
+          <el-button type="primary" size="small" :icon="Plus" :disabled="!session.canDevelopCurrentWorkspace" @click="resetToCreate">新建数据源</el-button>
         </div>
       </template>
 
@@ -208,8 +302,11 @@ onMounted(load)
           v-for="ds in filteredList"
           :key="ds.id"
           class="ds-item"
+          role="button"
+          tabindex="0"
           :class="{ active: mode === 'edit' && selectedId === ds.id }"
           @click="selectDatasource(ds)"
+          @keydown.enter="selectDatasource(ds)"
         >
           <div class="ds-item-top">
             <span class="ds-name">{{ ds.name }}</span>
@@ -224,7 +321,7 @@ onMounted(load)
       </div>
     </el-card>
 
-    <!-- Right Detail / Editor Panel (Zero Modals!) -->
+    <!-- Right Detail / Editor Panel -->
     <el-card shadow="never" class="detail-pane">
       <template #header>
         <div class="pane-head">
@@ -237,10 +334,13 @@ onMounted(load)
             </span>
           </div>
           <div style="display: flex; gap: 8px">
-            <el-button v-if="mode === 'edit'" :icon="Refresh" :loading="syncing" @click="syncMetadata">
+            <el-button v-if="mode === 'edit'" :icon="Refresh" :loading="syncing" :disabled="!session.canDevelopCurrentWorkspace" @click="syncMetadata">
               刷新元数据 / Drift 巡检
             </el-button>
-            <el-button type="primary" :loading="saving" @click="submitForm">
+            <el-button v-if="mode === 'edit' && selectedDatasource && session.canManageCurrentWorkspace" @click="toggleStatus">
+              {{ selectedDatasource.status === 'ENABLED' ? '停用' : '启用' }}
+            </el-button>
+            <el-button v-if="session.canDevelopCurrentWorkspace" type="primary" :loading="saving" @click="submitForm">
               {{ mode === 'create' ? '创建并同步' : '保存变更' }}
             </el-button>
           </div>
@@ -255,7 +355,7 @@ onMounted(load)
         title="数据范围冻结规则：被已发布 API 版本引用后，禁止切库或扩大白名单；允许收紧白名单（自动递增 Policy Epoch 使缓存失效）、轮换凭据与调整并发预算。"
       />
 
-      <el-form :model="form" label-position="top">
+      <el-form :model="form" label-position="top" :disabled="!session.canDevelopCurrentWorkspace">
         <div class="form-grid">
           <el-form-item label="数据源编码">
             <el-input v-model="form.code" :disabled="mode === 'edit'" placeholder="如 order_mysql_ro" />
@@ -300,6 +400,13 @@ onMounted(load)
 
         <el-divider content-position="left">允许访问的数据集白名单（allowed_datasets）</el-divider>
         <div class="tag-editor">
+          <div v-if="mode === 'edit' && datasets.length" class="tag-input-row">
+            <el-select v-model="selectedDatasetToAdd" filterable placeholder="从已同步元数据中选择 Dataset" style="width: 100%"
+              @change="addSelectedDataset">
+              <el-option v-for="dataset in datasets" :key="dataset.id" :value="dataset.datasetName"
+                :label="`${dataset.datasetName} (${dataset.datasetType})`" />
+            </el-select>
+          </div>
           <div class="tag-input-row">
             <el-input
               v-model="newDatasetInput"
@@ -312,7 +419,7 @@ onMounted(load)
             <el-tag
               v-for="tag in form.allowedDatasets"
               :key="tag"
-              closable
+              :closable="session.canDevelopCurrentWorkspace"
               size="large"
               @close="removeDatasetTag(tag)"
             >

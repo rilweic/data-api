@@ -45,6 +45,9 @@ public class AuthorizationService {
     }
 
     public SysUser requirePortalUser() {
+        if (SessionScopes.CONSOLE.isLogin()) {
+            return loadActiveUser(SessionScopes.CONSOLE.getLoginIdAsLong());
+        }
         SessionScopes.PORTAL.checkLogin();
         return loadActiveUser(SessionScopes.PORTAL.getLoginIdAsLong());
     }
@@ -57,6 +60,21 @@ public class AuthorizationService {
         SysUser user = requireConsoleUser();
         if (!isSuperAdmin(user)) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "SUPER_ADMIN role required");
+        }
+        return user;
+    }
+
+    public SysUser requireAnyWorkspaceRole(Set<String> allowedRoles) {
+        SysUser user = requireConsoleUser();
+        if (isSuperAdmin(user)) {
+            return user;
+        }
+        boolean matched = workspaceMemberMapper.selectList(
+                        new LambdaQueryWrapper<WorkspaceMember>().eq(WorkspaceMember::getUserId, user.getId()))
+                .stream()
+                .anyMatch(m -> allowedRoles.contains(m.getRole()));
+        if (!matched) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "Required role in at least one workspace: " + allowedRoles);
         }
         return user;
     }

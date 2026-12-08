@@ -178,3 +178,86 @@ code {
   margin-top: 16px;
   justify-content: flex-end;
 }
+
+
+[role='button']:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+}
+
+.copy-fallback .el-message-box__message {
+  user-select: text;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+@media (max-width: 1100px) {
+  .split-workbench,
+  .wb-split,
+  .split-panel {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .create-grid,
+  .meta-grid,
+  .form-grid,
+  .form-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  .side-editor {
+    width: auto;
+  }
+}
+
+@media (max-width: 720px) {
+  .header {
+    padding: 0 12px !important;
+  }
+
+  .brand-name,
+  .page-title,
+  .header .divider,
+  .user .role {
+    display: none !important;
+  }
+
+  .content {
+    padding: 8px !important;
+  }
+
+  .create-grid,
+  .meta-grid,
+  .form-grid,
+  .form-grid-3,
+  .two-col {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .login-card {
+    width: calc(100vw - 32px) !important;
+  }
+
+  .el-card {
+    --el-card-padding: 12px;
+  }
+}
+
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+@media (max-width: 720px) {
+  .login-page {
+    padding: 16px;
+  }
+
+  .login-card {
+    width: 100% !important;
+    max-width: 400px;
+    margin: 0;
+  }
+}

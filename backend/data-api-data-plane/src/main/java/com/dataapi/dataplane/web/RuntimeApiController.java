@@ -14,6 +14,7 @@ import com.dataapi.dataplane.auth.M2MAuthService.AuthContext;
 import com.dataapi.dataplane.observability.AsyncAccessLogWriter;
 import com.dataapi.dataplane.observability.RuntimeMetricsRecorder;
 import com.dataapi.dataplane.sync.ContiguousWatermarkSyncManager;
+import com.dataapi.dataplane.sync.DataPlaneNodeHeartbeat;
 import com.dataapi.datasource.executor.ElasticsearchQueryExecutor;
 import com.dataapi.datasource.executor.MySqlExecutionTracker;
 import com.dataapi.datasource.executor.MySqlQueryExecutor;
@@ -39,6 +40,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Full 10-step Data Plane execution pipeline:
@@ -54,6 +56,7 @@ import java.util.*;
 public class RuntimeApiController {
 
     private final ContiguousWatermarkSyncManager syncManager;
+    private final DataPlaneNodeHeartbeat nodeHeartbeat;
     private final M2MAuthService authService;
     private final DistributedRateLimitService rateLimitService;
     private final SameSlotQuotaService quotaService;
@@ -116,6 +119,11 @@ public class RuntimeApiController {
                 outcome = "DATASOURCE_UNAVAILABLE";
                 throw new BusinessException(ErrorCode.DATASOURCE_UNAVAILABLE, "Target datasource is disabled or missing");
             }
+            PhysicalEndpoint routeEndpoint = snapshot.getPhysicalEndpointsById().get(ds.getPhysicalEndpointId());
+            if (routeEndpoint == null || !"ENABLED".equals(routeEndpoint.getStatus())) {
+                outcome = "DATASOURCE_UNAVAILABLE";
+                throw new BusinessException(ErrorCode.DATASOURCE_UNAVAILABLE, "Physical Endpoint is disabled or missing");
+            }
             GuardrailConfig guardrails = parseJson(version.getGuardrailConfig(), GuardrailConfig.class, new GuardrailConfig());
 
             // 3. M2M Authentication & Version-Scoped Subscription Authorization
@@ -135,7 +143,7 @@ public class RuntimeApiController {
             paramSchemaValidator.validateAndApplyDefaults(version.getParamSchema(), params);
 
             // 5. Quota read-only pre-check -> 5-tier QPS Rate Limit -> Atomic {subId} Day+Month Quota Reserve
-            int activeReplicas = 1;
+            int activeReplicas = nodeHeartbeat.getActiveReplicaCount();
             quotaService.preCheckReadOnly(auth.getSubscription());
             rlDecision = rateLimitService.checkAllTiers(
                     snapshot, ds.getPhysicalEndpointId(), ds.getId(), version.getApiId(),
@@ -161,14 +169,16 @@ public class RuntimeApiController {
             // 6. Epoch-keyed L1 (Caffeine) & L2 (Redis) Response Cache Lookup
             if (Boolean.TRUE.equals(cacheConfig.getEnabled())) {
                 if (Boolean.TRUE.equals(cacheConfig.getL1Enabled())) {
-                    Object cachedL1 = syncManager.getL1ResponseCache().getIfPresent(cacheKey);
-                    if (cachedL1 instanceof ApiResponse<?> l1Resp) {
+                    ContiguousWatermarkSyncManager.L1CacheEntry cachedL1 =
+                            syncManager.getL1ResponseCache().getIfPresent(cacheKey);
+                    if (cachedL1 != null) {
                         outcome = "CACHE_HIT_L1";
                         if (Boolean.FALSE.equals(cacheConfig.getCacheHitCountsQuota())) {
                             quotaService.refundIdempotent(quotaReservation);
                             quotaCharged = 0;
                         }
-                        return okWithHeaders(requestId, rlDecision, "HIT-L1", null, l1Resp);
+                        return okWithHeaders(requestId, rlDecision, "HIT-L1", null,
+                                copyWithRequestId(cachedL1.response(), requestId));
                     }
                 }
                 Optional<L2ResponseCacheService.CachedEnvelope> l2Opt = l2CacheService.get(cacheKey);
@@ -176,13 +186,15 @@ public class RuntimeApiController {
                     ApiResponse<?> l2Resp = objectMapper.readValue(l2Opt.get().getPayloadJson(), ApiResponse.class);
                     outcome = "CACHE_HIT_L2";
                     if (Boolean.TRUE.equals(cacheConfig.getL1Enabled())) {
-                        syncManager.getL1ResponseCache().put(cacheKey, l2Resp);
+                        syncManager.getL1ResponseCache().put(cacheKey,
+                                new ContiguousWatermarkSyncManager.L1CacheEntry(l2Resp, l1TtlMillis(cacheConfig)));
                     }
                     if (Boolean.FALSE.equals(cacheConfig.getCacheHitCountsQuota())) {
                         quotaService.refundIdempotent(quotaReservation);
                         quotaCharged = 0;
                     }
-                    return okWithHeaders(requestId, rlDecision, "HIT-L2", null, l2Resp);
+                    return okWithHeaders(requestId, rlDecision, "HIT-L2", null,
+                            copyWithRequestId(l2Resp, requestId));
                 }
             }
 
@@ -201,7 +213,8 @@ public class RuntimeApiController {
 
             final DatasourceEntity targetDs = ds;
             final ApiVersion targetVersion = version;
-            final MySqlExecutionTracker mysqlTracker = new MySqlExecutionTracker(requestId);
+            final MySqlExecutionTracker mysqlTracker = new MySqlExecutionTracker(
+                    requestId, () -> poolManager.openMySqlControlConnection(targetDs));
             QueryExecutionResult execResult;
             try {
                 execResult = resilienceManager.execute(
@@ -240,7 +253,8 @@ public class RuntimeApiController {
 
             if (Boolean.TRUE.equals(cacheConfig.getEnabled())) {
                 if (Boolean.TRUE.equals(cacheConfig.getL1Enabled())) {
-                    syncManager.getL1ResponseCache().put(cacheKey, response);
+                    syncManager.getL1ResponseCache().put(cacheKey,
+                            new ContiguousWatermarkSyncManager.L1CacheEntry(response, l1TtlMillis(cacheConfig)));
                 }
                 l2CacheService.put(cacheKey, objectMapper.writeValueAsString(response),
                         cacheConfig.getL2TtlSeconds() != null ? cacheConfig.getL2TtlSeconds() : 60,
@@ -272,7 +286,8 @@ public class RuntimeApiController {
             log.error("Data plane execution failed requestId={}", requestId, ex);
             return ResponseEntity.status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
                     .header("X-Request-Id", requestId)
-                    .body(ApiResponse.fail(requestId, ErrorCode.INTERNAL_ERROR, ex.getMessage()));
+                    .body(ApiResponse.fail(requestId, ErrorCode.INTERNAL_ERROR,
+                            ErrorCode.INTERNAL_ERROR.getDefaultMessage()));
         } finally {
             long totalLatency = System.currentTimeMillis() - startMs;
             metricsRecorder.record(workspaceCode, outcome, httpStatus, totalLatency);
@@ -377,12 +392,28 @@ public class RuntimeApiController {
                     if (!Boolean.TRUE.equals(cacheConfig.getStaleCacheCountsQuota())) {
                         quotaService.refundIdempotent(quotaReservation);
                     }
-                    return okWithHeaders(requestId, rlDecision, "STALE", "stale-cache", resp);
+                    return okWithHeaders(requestId, rlDecision, "STALE", "stale-cache",
+                            copyWithRequestId(resp, requestId));
                 } catch (Exception ignored) {
                 }
             }
         }
         return null;
+    }
+
+    private long l1TtlMillis(CacheConfig cacheConfig) {
+        return TimeUnit.SECONDS.toMillis(cacheConfig.getL1TtlSeconds() != null
+                ? Math.max(1, cacheConfig.getL1TtlSeconds()) : 15);
+    }
+
+    private ApiResponse<?> copyWithRequestId(ApiResponse<?> cached, String requestId) {
+        return ApiResponse.builder()
+                .code(cached.getCode())
+                .message(cached.getMessage())
+                .requestId(requestId)
+                .data(cached.getData())
+                .page(cached.getPage())
+                .build();
     }
 
     private ResponseEntity<ApiResponse<?>> okWithHeaders(String requestId,
@@ -463,7 +494,7 @@ public class RuntimeApiController {
         try {
             return objectMapper.readValue(json, new TypeReference<>() {});
         } catch (Exception e) {
-            return List.of();
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "Invalid masking_rules definition", e);
         }
     }
 }

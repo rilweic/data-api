@@ -25,7 +25,7 @@ import java.util.*;
 
 /**
  * Manages logical Datasources and Physical Endpoints, enforcing data-scope freeze once referenced
- * by any PUBLISHED/DEPRECATED API Version (narrowing allowed_datasets bumps policyEpoch to invalidate caches).
+ * by any recoverable PUBLISHED/DEPRECATED/OFFLINE API Version (narrowing allowed_datasets bumps policyEpoch).
  */
 @Service
 @RequiredArgsConstructor
@@ -48,9 +48,53 @@ public class DatasourceService {
                 .orderByDesc(DatasourceEntity::getId));
     }
 
-    public List<PhysicalEndpoint> listPhysicalEndpoints() {
+    public List<PhysicalEndpoint> listPhysicalEndpoints(Set<Long> allowedWorkspaceIds) {
+        if (allowedWorkspaceIds == null) {
+            return physicalEndpointMapper.selectList(new LambdaQueryWrapper<PhysicalEndpoint>()
+                    .orderByAsc(PhysicalEndpoint::getId));
+        }
+        if (allowedWorkspaceIds.isEmpty()) return List.of();
+        List<Long> endpointIds = datasourceMapper.selectList(new LambdaQueryWrapper<DatasourceEntity>()
+                        .in(DatasourceEntity::getWorkspaceId, allowedWorkspaceIds))
+                .stream().map(DatasourceEntity::getPhysicalEndpointId).distinct().toList();
+        if (endpointIds.isEmpty()) return List.of();
         return physicalEndpointMapper.selectList(new LambdaQueryWrapper<PhysicalEndpoint>()
+                .in(PhysicalEndpoint::getId, endpointIds)
                 .orderByAsc(PhysicalEndpoint::getId));
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public PhysicalEndpoint updatePhysicalEndpoint(Long id, Integer maxClusterConcurrent, Integer maxClusterQps,
+                                                   Integer dryRunMaxConcurrent, Integer maxQueryExecutionMs,
+                                                   String status) {
+        PhysicalEndpoint endpoint = physicalEndpointMapper.selectById(id);
+        if (endpoint == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Physical Endpoint not found");
+        if (maxClusterConcurrent != null && maxClusterConcurrent > 0) endpoint.setMaxClusterConcurrent(maxClusterConcurrent);
+        if (maxClusterQps != null && maxClusterQps > 0) endpoint.setMaxClusterQps(maxClusterQps);
+        if (dryRunMaxConcurrent != null && dryRunMaxConcurrent > 0) endpoint.setDryRunMaxConcurrent(dryRunMaxConcurrent);
+        if (maxQueryExecutionMs != null && maxQueryExecutionMs > 0) endpoint.setMaxQueryExecutionMs(maxQueryExecutionMs);
+        if (status != null) {
+            if (!Set.of("ENABLED", "DISABLED").contains(status)) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID, "Physical Endpoint status must be ENABLED or DISABLED");
+            }
+            endpoint.setStatus(status);
+        }
+        physicalEndpointMapper.updateById(endpoint);
+        syncPublisher.recordAndSchedulePublish("PHYSICAL_ENDPOINT", endpoint.getId(), "UPSERT");
+        return endpoint;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DatasourceEntity updateStatus(Long id, String status) {
+        DatasourceEntity datasource = datasourceMapper.selectById(id);
+        if (datasource == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Datasource not found");
+        if (!Set.of("ENABLED", "DISABLED").contains(status)) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "Datasource status must be ENABLED or DISABLED");
+        }
+        datasource.setStatus(status);
+        datasourceMapper.updateById(datasource);
+        syncPublisher.recordAndSchedulePublish("DATASOURCE", id, "UPSERT");
+        return datasource;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -91,7 +135,7 @@ public class DatasourceService {
 
     /**
      * Enforces Datasource data-scope freeze:
-     * Once referenced by PUBLISHED/DEPRECATED API Versions, changing physical endpoint, database name,
+     * Once referenced by PUBLISHED/DEPRECATED/OFFLINE API Versions, changing physical endpoint, database name,
      * or expanding allowed_datasets is rejected; only credential rotation, pool/timeout tuning,
      * and narrowing allowed_datasets (incrementing policyEpoch) are permitted in place.
      */
@@ -109,29 +153,29 @@ public class DatasourceService {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Datasource not found: " + datasourceId);
         }
 
-        boolean referencedByActiveVersion = apiVersionMapper.countActivePublishedByDatasource(datasourceId) > 0;
+        boolean freezeReferenced = apiVersionMapper.countFreezeReferencedByDatasource(datasourceId) > 0;
         EndpointConfig oldEndpoint = fromJson(existing.getEndpointConfig(), EndpointConfig.class);
         Set<String> oldAllowed = new LinkedHashSet<>(fromJsonList(existing.getAllowedDatasets()));
         Set<String> nextAllowed = newAllowedDatasets != null ? new LinkedHashSet<>(newAllowedDatasets) : oldAllowed;
 
-        if (referencedByActiveVersion) {
+        if (freezeReferenced) {
             if (newEndpointConfig != null) {
                 String oldFp = PhysicalEndpointFingerprint.compute(existing.getType(), oldEndpoint);
                 String newFp = PhysicalEndpointFingerprint.compute(existing.getType(), newEndpointConfig);
                 if (!oldFp.equals(newFp)) {
                     throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION,
-                            "Cannot change physical endpoint on a Datasource referenced by active API Versions; create a new Datasource and publish a new API Version");
+                            "Cannot change physical endpoint on a Datasource referenced by recoverable API Versions; create a new Datasource and publish a new API Version");
                 }
                 if ("MYSQL".equalsIgnoreCase(existing.getType())
                         && !Objects.equals(oldEndpoint.getDatabase(), newEndpointConfig.getDatabase())) {
                     throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION,
-                            "Cannot change target database on a Datasource referenced by active API Versions; create a new Datasource and publish a new API Version");
+                            "Cannot change target database on a Datasource referenced by recoverable API Versions; create a new Datasource and publish a new API Version");
                 }
             }
             for (String candidate : nextAllowed) {
                 if (!oldAllowed.contains(candidate)) {
                     throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION,
-                            "Cannot expand allowed_datasets ('" + candidate + "') on a Datasource referenced by active API Versions; create a new Datasource and publish a new API Version");
+                            "Cannot expand allowed_datasets ('" + candidate + "') on a Datasource referenced by recoverable API Versions; create a new Datasource and publish a new API Version");
                 }
             }
         } else if (newEndpointConfig != null) {

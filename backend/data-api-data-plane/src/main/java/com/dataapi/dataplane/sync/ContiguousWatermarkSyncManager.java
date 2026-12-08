@@ -8,6 +8,9 @@ import com.dataapi.domain.sync.RuntimeSnapshot;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
+import com.dataapi.common.model.ApiResponse;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,9 +22,9 @@ import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -35,6 +38,7 @@ public class ContiguousWatermarkSyncManager {
 
     private final ConsistentSnapshotLoader snapshotLoader;
     private final MetadataChangeLogMapper changeLogMapper;
+    private final WorkspaceMapper workspaceMapper;
     private final PhysicalEndpointMapper physicalEndpointMapper;
     private final DatasourceMapper datasourceMapper;
     private final DataApiMapper dataApiMapper;
@@ -58,13 +62,39 @@ public class ContiguousWatermarkSyncManager {
     private volatile boolean bootstrapped = false;
     private volatile long lastAppliedVerifiedAtMs = 0L;
 
-    /** Short-lived L1 Caffeine response cache keyed by "{apiVersionId}:{dsPolicyEpoch}:{apiCacheEpoch}:{paramHash}" */
-    private final Cache<String, Object> l1ResponseCache = Caffeine.newBuilder()
-            .maximumSize(10_000)
-            .expireAfterWrite(Duration.ofSeconds(30))
-            .build();
+    @Value("${data-api.cache.l1-max-entries:10000}")
+    private long l1MaxEntries;
 
-    public Cache<String, Object> getL1ResponseCache() {
+    private Cache<String, L1CacheEntry> l1ResponseCache;
+
+    public record L1CacheEntry(ApiResponse<?> response, long ttlMillis) {}
+
+    @PostConstruct
+    public void initializeL1Cache() {
+        l1ResponseCache = Caffeine.newBuilder()
+                .maximumSize(l1MaxEntries)
+                .expireAfter(new Expiry<String, L1CacheEntry>() {
+                    @Override
+                    public long expireAfterCreate(String key, L1CacheEntry value, long currentTime) {
+                        return TimeUnit.MILLISECONDS.toNanos(Math.max(1L, value.ttlMillis()));
+                    }
+
+                    @Override
+                    public long expireAfterUpdate(String key, L1CacheEntry value, long currentTime,
+                                                  long currentDuration) {
+                        return TimeUnit.MILLISECONDS.toNanos(Math.max(1L, value.ttlMillis()));
+                    }
+
+                    @Override
+                    public long expireAfterRead(String key, L1CacheEntry value, long currentTime,
+                                                long currentDuration) {
+                        return currentDuration;
+                    }
+                })
+                .build();
+    }
+
+    public Cache<String, L1CacheEntry> getL1ResponseCache() {
         return l1ResponseCache;
     }
 
@@ -191,6 +221,23 @@ public class ContiguousWatermarkSyncManager {
         RuntimeSnapshot.RuntimeSnapshotBuilder builder = cur.toBuilder().version(newVersion);
 
         switch (domain) {
+            case "WORKSPACE" -> {
+                Map<Long, Workspace> byId = new HashMap<>(cur.getWorkspacesById());
+                Map<String, Workspace> byCode = new HashMap<>(cur.getWorkspacesByCode());
+                Workspace workspace = workspaceMapper.selectById(targetId);
+                Workspace old = byId.get(targetId);
+                if (old != null) byCode.remove(old.getCode());
+                if (workspace == null || "DELETE".equals(operation)) {
+                    byId.remove(targetId);
+                } else {
+                    byId.put(targetId, workspace);
+                    byCode.put(workspace.getCode(), workspace);
+                }
+                builder.workspacesById(Collections.unmodifiableMap(byId))
+                        .workspacesByCode(Collections.unmodifiableMap(byCode))
+                        .publishedRoutes(RuntimeSnapshot.buildPublishedRoutes(byId, cur.getApisById(),
+                                cur.getApiVersionsById()));
+            }
             case "PHYSICAL_ENDPOINT" -> {
                 Map<Long, PhysicalEndpoint> map = new HashMap<>(cur.getPhysicalEndpointsById());
                 PhysicalEndpoint pe = physicalEndpointMapper.selectById(targetId);

@@ -23,7 +23,7 @@
 - **无空洞热同步与可观测性**：
   - `metadata_sync_sequence` 同事务 `FOR UPDATE` 分配严格连续版本号，`REPEATABLE READ` 一致性快照冷启动，60s 租约超期自动摘流拒单。
   - Micrometer + `/actuator/prometheus` 指标、Redis 分钟级大盘趋势、异步批量落盘 MySQL 按天分区 `access_log`、Schema Drift 自动巡检与 OpenAPI 3.0.3 导出。
-- **Ant Design 5 风格双端前端**：`pnpm` Monorepo 拆分内部研发管理台（`apps/console`）与调用方自助门户（`apps/portal`）。
+- **Ant Design 5 风格统一前端**：单一 `apps/console` 站点整合研发管理与调用方自助门户，通过平台角色和 Workspace 角色动态显示菜单与操作能力。
 
 ---
 
@@ -59,8 +59,7 @@ data-api/
 │   └── data-api-assembly/             # 一体化发布打包模块 (生成 tar.gz 与启停脚本)
 └── frontend/                          # Vue 3 + TypeScript + pnpm Workspace Monorepo
     ├── packages/shared/               # Ant Design 5 主题样式、共享类型与 HTTP 客户端
-    ├── apps/console/                  # 内部研发与管理员工作台 (开发端口 5173)
-    └── apps/portal/                   # 调用方开发者自助门户 (开发端口 5174)
+    └── apps/console/                  # 统一管理与开发者门户 (开发端口 5173)
 ```
 
 ---
@@ -71,7 +70,7 @@ data-api/
 | :--- | :--- | :--- |
 | **JDK** | Java 17+ | 后端编译与运行 |
 | **Maven** | 3.9+ | 后端构建与打包 |
-| **Node.js / pnpm** | Node 20+ / pnpm 10+ | 前端双端开发与构建 |
+| **Node.js / pnpm** | Node 20+ / pnpm 10+ | 统一前端开发与构建 |
 | **MySQL** | 8.0+ | 平台元数据库（默认库名 `data_api_platform`，启动自动建表）及目标业务库 |
 | **Redis** | 7.x（单机或 Cluster） | 分布式限流、配额、物理并发租约、热同步广播、缓存与实时指标 |
 | **Elasticsearch** | 7.10+ 或 8.x | 目标 ES 数据源（可选，仅接入 ES 数据源时需要） |
@@ -99,33 +98,83 @@ export DATA_API_REDIS_PASSWORD=""
 export DATA_API_AES_MASTER_KEY="$(openssl rand -base64 32)"
 export DATA_API_JWT_SECRET="$(openssl rand -hex 32)"
 
+# Portal 调用示例使用的公网数据面地址（生产环境必须修改）
+export DATA_API_GATEWAY_PUBLIC_BASE_URL="https://api.example.com"
+
 # 首次初始化管理员账号密码（仅首次建库或管理员未初始化时生效，长度 >= 8）
 export DATA_API_INIT_ADMIN_PASSWORD="ChangeMe!2026"
 ```
 
-### 2. 启动后端服务
+### 2. 启动本地依赖与后端热更新服务（命令行模式）
+
+项目已在 `data-api-control-plane` 与 `data-api-data-plane` 接入 `spring-boot-devtools`（标记为 `<optional>true</optional>`，不会打入生产发布包），并配置多模块 `target/classes` 热监控。
+
+如本机尚未运行 MySQL、Redis、ES 和 Prometheus，可执行：
 
 ```bash
-# 终端 1：启动控制面（默认 8080，自动执行 Flyway 迁移并按 DATA_API_INIT_ADMIN_PASSWORD 初始化管理员）
-mvn -f backend/pom.xml -pl data-api-control-plane spring-boot:run
-
-# 终端 2：启动数据面（默认 8081，完成一致性冷启动后 Readiness 置为 UP）
-mvn -f backend/pom.xml -pl data-api-data-plane spring-boot:run
+docker compose -f deploy/docker-compose.yml up -d
 ```
 
-### 3. 启动前端双端界面
+首次运行前，先将基础子模块安装到本地 Maven 仓库一次：
+
+```bash
+mvn -f backend/pom.xml install -DskipTests
+```
+
+然后按需启动热更新服务（若 `8080` 端口被占用，可通过 `CONTROL_PLANE_PORT=18080 DATA_PLANE_PORT=18081` 覆盖）：
+
+```bash
+# 终端 1：启动控制面（激活 dev Profile 开启 DevTools 热重启）
+mvn -f backend/pom.xml -pl data-api-control-plane spring-boot:run \
+  -Dspring-boot.run.profiles=dev
+
+# 终端 2：启动数据面（激活 dev Profile 开启 DevTools 热重启）
+mvn -f backend/pom.xml -pl data-api-data-plane spring-boot:run \
+  -Dspring-boot.run.profiles=dev
+
+# 终端 3：启动自动增量编译监听（不依赖 IDEA，改完任意模块 Java/YAML 保存后自动编译并触发热重启）
+./scripts/dev-watch-compile.sh
+```
+
+> 若不启动 `dev-watch-compile.sh`，也可以在修改完后端代码后手动执行一次 `mvn -f backend/pom.xml compile`，正在运行的控制面与数据面会在 1~2 秒内自动完成热重载。
+
+### 3. 启动统一前端界面（自带 Vite HMR 毫秒级热更新）
 
 ```bash
 pnpm --dir frontend install
 
-# 终端 3：研发管理台 Console (http://localhost:5173，需 PLATFORM_ADMIN / WORKSPACE_ADMIN / API_DEVELOPER 角色)
-pnpm --dir frontend dev:console
-
-# 终端 4：开发者自助门户 Portal (http://localhost:5174，与 Console 会话物理隔离)
-pnpm --dir frontend dev:portal
+# 若后端为 18080，可通过 CONTROL_PLANE_PORT 指定；默认代理到 8080
+CONTROL_PLANE_PORT=18080 pnpm --dir frontend dev
 ```
 
-> Console 与 Portal 使用独立会话作用域（`console` / `portal`），退出登录会同时吊销服务端会话；控制面所有配置、审批与凭证签发操作均强制校验角色权限、Workspace 成员资格与 Consumer App 归属。
+> 统一站点使用一次 Console 登录访问管理与自助门户能力。纯开发者可看到 API 市场、应用凭证和订阅；Workspace 成员按空间角色看到管理、治理与审计菜单。后端接口仍强制校验角色、Workspace 成员资格与 Consumer App 归属。
+
+### 4. 在 IntelliJ IDEA 中运行与热更新
+
+如果后续需要在 IntelliJ IDEA 中进行断点调试与热更新，按以下步骤配置即可：
+
+1. **导入工程与配置 JDK 17**
+   - 在 IDEA 中打开仓库根目录 `/path/to/data-api`（或直接导入 `backend/pom.xml` 为 Maven Project）。
+   - 打开 `File -> Project Structure -> Project`，将 **SDK** 与 **Language level** 设置为 **Java 17**。
+   - 在右侧 **Maven** 面板中确认所有子模块（`data-api-common` ~ `data-api-data-plane`）均已正常解析，可先执行一次 `Lifecycle -> compile`。
+2. **创建两个 Spring Boot 运行配置**
+   - **Control Plane**：Main class 选 `com.dataapi.controlplane.ControlPlaneApplication`
+   - **Data Plane**：Main class 选 `com.dataapi.dataplane.DataPlaneApplication`
+   - 两个配置均填写：
+     - **Active profiles**：`dev`
+     - **Environment variables**（按本机环境替换，切勿使用 `admin123`）：
+       ```text
+       CONTROL_PLANE_PORT=18080;DATA_PLANE_PORT=18081;DATA_API_MYSQL_HOST=127.0.0.1;DATA_API_MYSQL_PORT=13306;DATA_API_MYSQL_DB=data_api_platform;DATA_API_MYSQL_USER=root;DATA_API_MYSQL_PASSWORD=root;DATA_API_REDIS_HOST=127.0.0.1;DATA_API_REDIS_PORT=6379;DATA_API_AES_MASTER_KEY=<32字节Base64密钥>;DATA_API_JWT_SECRET=<32位以上随机密钥>
+       ```
+       > 首次初始化管理员密码时，仅需在 Control Plane 的环境变量里临时追加 `DATA_API_INIT_ADMIN_PASSWORD=<强密码>`，启动完成后即可移除。
+3. **开启 IDEA 自动热更新（DevTools + HotSwap）**
+   - **手动触发（推荐，可控性强）**：修改代码后直接按 `Cmd + F9`（macOS）或 `Ctrl + F9`（Windows/Linux）执行 **Build Project**，DevTools 会自动在 1~2 秒内热重启；在 **Debug 模式**下修改方法体内部代码时，还会触发 JVM HotSwap 零重启生效。
+   - **保存自动触发（可选）**：
+     1. 打开 `Settings -> Build, Execution, Deployment -> Compiler`，勾选 **Build project automatically**；
+     2. 打开 `Settings -> Advanced Settings`，勾选 **Allow auto-make to start even if developed application is currently running**。
+4. **先启 Control Plane，再启 Data Plane，最后启前端**
+   - 在 IDEA 中先后点击 `ControlPlaneApplication` 和 `DataPlaneApplication` 的 Run / Debug 按钮。
+   - 在 IDEA 内置 Terminal 中运行 `CONTROL_PLANE_PORT=18080 pnpm --dir frontend dev` 即可实现前后端全栈热更新联调。
 
 ---
 
@@ -134,7 +183,7 @@ pnpm --dir frontend dev:portal
 ### 1. 构建发布包
 
 ```bash
-# 1) 先构建 Vue 3 双端静态资源
+# 1) 先构建 Vue 3 统一前端静态资源
 pnpm --dir frontend build
 
 # 2) 使用 Maven Assembly 打出一体化 tar.gz 包
@@ -155,13 +204,12 @@ data-api-platform-0.1.0-SNAPSHOT/
 ├── conf/
 │   ├── control-plane.yml   # 控制面外置配置
 │   ├── data-plane.yml      # 数据面外置配置
-│   └── nginx-example.conf  # Nginx 双端与网关反向代理参考配置
+│   └── nginx-example.conf  # Nginx 统一前端、控制面与网关反向代理参考配置
 ├── lib/
 │   ├── data-api-control-plane.jar
 │   └── data-api-data-plane.jar
 ├── ui/
-│   ├── console/            # 研发管理台静态产物
-│   └── portal/             # 开发者门户静态产物
+│   └── console/            # 统一前端静态产物
 ├── logs/                   # 运行日志目录（自动创建）
 └── run/                    # PID 文件目录（自动创建）
 ```
@@ -191,7 +239,7 @@ CONTROL_PLANE_PORT=8080 DATA_PLANE_PORT=8081 ./bin/start-all.sh
 ./bin/stop-all.sh
 ```
 
-> 生产部署可将 `ui/console` 与 `ui/portal` 托管于 Nginx，参考 [conf/nginx-example.conf](./backend/data-api-assembly/src/main/conf/nginx-example.conf)。如需接入 Prometheus，抓取数据面 `/actuator/prometheus` 即可。
+> 生产部署可将 `ui/console` 统一前端托管于 Nginx，参考 [conf/nginx-example.conf](./backend/data-api-assembly/src/main/conf/nginx-example.conf)。如需接入 Prometheus，抓取数据面 `/actuator/prometheus` 即可。
 
 ---
 
@@ -237,6 +285,6 @@ curl -i "http://127.0.0.1:8081/api/default/v1/orders/search?page=1&pageSize=20" 
 # 运行全 6 模块单元测试 + 真实环境（MySQL/Redis/ES）故障注入集成测试
 mvn -f backend/pom.xml test
 
-# 前端严格 TypeScript 检查与双端生产构建
+# 前端严格 TypeScript 检查与统一站点生产构建
 pnpm --dir frontend build
 ```

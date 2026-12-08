@@ -14,6 +14,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -104,6 +105,7 @@ public class SameSlotQuotaService {
     private final DefaultRedisScript<List> reserveScript;
     private final DefaultRedisScript<Long> refundScript;
     private final ConcurrentHashMap<String, AtomicLong> softLocalCounters = new ConcurrentHashMap<>();
+    private final Set<String> localRefundedReservations = ConcurrentHashMap.newKeySet();
 
     @Data
     @Builder
@@ -224,16 +226,8 @@ public class SameSlotQuotaService {
                 throw new BusinessException(ErrorCode.REDIS_STRICT_GUARD_UNAVAILABLE,
                         "HARD quota reserve failed: Redis unavailable");
             }
-            // SOFT quota degrades to local replica-scaled approximate counter
             log.warn("Redis unavailable during SOFT quota reserve for subId={}; degrading locally", sub.getId());
-            if (dayLimit >= 0) {
-                long localCap = Math.max(1, dayLimit / Math.max(1, activeReplicaCount));
-                long used = softLocalCounters.computeIfAbsent(dKey, k -> new AtomicLong(0)).incrementAndGet();
-                if (used > localCap) {
-                    softLocalCounters.get(dKey).decrementAndGet();
-                    throw new BusinessException(ErrorCode.QUOTA_EXCEEDED, "Soft local daily quota exceeded during Redis outage");
-                }
-            }
+            reserveLocalDayAndMonth(dKey, mKey, dayLimit, monthLimit, activeReplicaCount);
             return QuotaReservation.builder()
                     .reserved(true)
                     .redisBacked(false)
@@ -249,6 +243,37 @@ public class SameSlotQuotaService {
         return QuotaReservation.builder().reserved(false).build();
     }
 
+    private void reserveLocalDayAndMonth(String dayKey, String monthKey, long dayLimit,
+                                         long monthLimit, int activeReplicaCount) {
+        synchronized (softLocalCounters) {
+            long dayCap = localCap(dayLimit, activeReplicaCount);
+            long monthCap = localCap(monthLimit, activeReplicaCount);
+            AtomicLong dayCounter = dayLimit >= 0
+                    ? softLocalCounters.computeIfAbsent(dayKey, k -> new AtomicLong(0)) : null;
+            AtomicLong monthCounter = monthLimit >= 0
+                    ? softLocalCounters.computeIfAbsent(monthKey, k -> new AtomicLong(0)) : null;
+            if (dayCounter != null && dayCounter.get() >= dayCap) {
+                throw new BusinessException(ErrorCode.QUOTA_EXCEEDED,
+                        "Soft local daily quota exceeded during Redis outage");
+            }
+            if (monthCounter != null && monthCounter.get() >= monthCap) {
+                throw new BusinessException(ErrorCode.QUOTA_EXCEEDED,
+                        "Soft local monthly quota exceeded during Redis outage");
+            }
+            if (dayCounter != null) dayCounter.incrementAndGet();
+            if (monthCounter != null) monthCounter.incrementAndGet();
+        }
+    }
+
+    private long localCap(long limit, int activeReplicaCount) {
+        return limit < 0 ? Long.MAX_VALUE : Math.max(1L, limit / Math.max(1, activeReplicaCount));
+    }
+
+    private void decrementLocalCounter(String key) {
+        AtomicLong counter = softLocalCounters.get(key);
+        if (counter != null) counter.updateAndGet(v -> v > 0 ? v - 1 : 0);
+    }
+
     /**
      * Atomically and idempotently refunds Day+Month quota on 5xx, STATIC_JSON, or STALE_CACHE outcomes.
      * Safe to invoke multiple times for the same requestId.
@@ -258,9 +283,10 @@ public class SameSlotQuotaService {
             return false;
         }
         if (!reservation.isRedisBacked()) {
-            AtomicLong counter = softLocalCounters.get(reservation.getDayKey());
-            if (counter != null) {
-                counter.updateAndGet(v -> v > 0 ? v - 1 : 0);
+            synchronized (softLocalCounters) {
+                if (!localRefundedReservations.add(reservation.getResKey())) return false;
+                if (reservation.isHasDayLimit()) decrementLocalCounter(reservation.getDayKey());
+                if (reservation.isHasMonthLimit()) decrementLocalCounter(reservation.getMonthKey());
             }
             return true;
         }

@@ -1,23 +1,29 @@
 <script setup lang="ts">
 import type {
   CircuitBreakerPolicyItem,
+  ConsumerAppItem,
   DataApiItem,
   DatasourceItem,
   RateLimitPolicyItem,
   SubscriptionItem,
 } from '@data-api/shared'
 import { Plus } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, reactive, ref, watch } from 'vue'
 import { consoleApi } from '@/api'
+import { useSessionStore } from '@/stores/session'
 
+const session = useSessionStore()
 const activeTab = ref('subscriptions')
-const subStatusFilter = ref<'ALL' | 'PENDING' | 'APPROVED' | 'REVOKED'>('ALL')
+const saving = ref(false)
+const subStatusFilter = ref<'ALL' | 'PENDING' | 'APPROVED' | 'REVOKED' | 'REJECTED'>('ALL')
 const subscriptions = ref<SubscriptionItem[]>([])
 const rateLimits = ref<RateLimitPolicyItem[]>([])
 const circuitBreakers = ref<CircuitBreakerPolicyItem[]>([])
 const datasources = ref<DatasourceItem[]>([])
 const apis = ref<DataApiItem[]>([])
+const apps = ref<ConsumerAppItem[]>([])
+const endpoints = ref<{ id: number; name: string; fingerprint: string }[]>([])
 
 const currentSub = ref<SubscriptionItem | null>(null)
 const approveForm = reactive({
@@ -44,6 +50,7 @@ const cbForm = reactive({
   workspaceId: 1,
   targetType: 'DATA_API' as 'DATASOURCE' | 'DATA_API',
   targetId: 1,
+  slidingWindowType: 'COUNT_BASED',
   slidingWindowSize: 20,
   minimumNumberOfCalls: 10,
   failureRateThreshold: 50,
@@ -61,7 +68,23 @@ const filteredSubs = computed(() => {
   return subscriptions.value.filter((s) => s.status === subStatusFilter.value)
 })
 
+function appLabel(id: number) {
+  const app = apps.value.find((item) => item.id === id)
+  return app ? `${app.name} (${app.appCode})` : `App #${id}`
+}
+
+function apiLabel(id: number) {
+  const api = apis.value.find((item) => item.id === id)
+  return api ? `${api.name} (${api.apiPath})` : `API #${id}`
+}
+
 const rlTargetOptions = computed(() => {
+  if (rlForm.targetType === 'PHYSICAL_ENDPOINT') {
+    return endpoints.value.map((endpoint) => ({ id: endpoint.id, label: `#${endpoint.id} ${endpoint.fingerprint}` }))
+  }
+  if (rlForm.targetType === 'CONSUMER_APP') {
+    return apps.value.map((app) => ({ id: app.id, label: `#${app.id} ${app.name} (${app.appCode})` }))
+  }
   if (rlForm.targetType === 'DATASOURCE') {
     return datasources.value.map((d) => ({ id: d.id, label: `#${d.id} ${d.name} (${d.code})` }))
   }
@@ -82,18 +105,26 @@ const cbTargetOptions = computed(() => {
 })
 
 async function loadAll() {
-  const [sRes, rlRes, cbRes, dsRes, apiRes] = await Promise.all([
-    consoleApi.get('/v1/subscriptions'),
-    consoleApi.get('/v1/governance/rate-limits'),
-    consoleApi.get('/v1/governance/circuit-breakers'),
-    consoleApi.get('/v1/workspaces/1/datasources'),
-    consoleApi.get('/v1/workspaces/1/apis'),
+  if (!session.currentWorkspaceId) return
+  rlForm.workspaceId = session.currentWorkspaceId
+  cbForm.workspaceId = session.currentWorkspaceId
+  const workspaceParams = { workspaceId: session.currentWorkspaceId }
+  const [sRes, rlRes, cbRes, dsRes, apiRes, appRes, endpointRes] = await Promise.all([
+    consoleApi.get('/v1/subscriptions', { params: workspaceParams }),
+    consoleApi.get('/v1/governance/rate-limits', { params: workspaceParams }),
+    consoleApi.get('/v1/governance/circuit-breakers', { params: workspaceParams }),
+    consoleApi.get(`/v1/workspaces/${session.currentWorkspaceId}/datasources`),
+    consoleApi.get(`/v1/workspaces/${session.currentWorkspaceId}/apis`),
+    consoleApi.get('/v1/consumer-apps', { params: workspaceParams }),
+    consoleApi.get('/v1/physical-endpoints', { params: workspaceParams }),
   ])
   subscriptions.value = sRes.data.data || []
   rateLimits.value = rlRes.data.data || []
   circuitBreakers.value = cbRes.data.data || []
   datasources.value = dsRes.data.data || []
   apis.value = apiRes.data.data || []
+  apps.value = appRes.data.data || []
+  endpoints.value = endpointRes.data.data || []
 
   if (currentSub.value) {
     const refreshed = subscriptions.value.find((s) => s.id === currentSub.value?.id)
@@ -132,13 +163,32 @@ function applyRequestedValues() {
 
 async function submitApprove() {
   if (!currentSub.value) return
-  await consoleApi.post(`/v1/subscriptions/${currentSub.value.id}/approve`, approveForm)
-  ElMessage.success(`订阅 #${currentSub.value.id} 已核定生效并热同步至数据面`)
+  saving.value = true
+  try {
+    await consoleApi.post(`/v1/subscriptions/${currentSub.value.id}/approve`, approveForm)
+    ElMessage.success(`订阅 #${currentSub.value.id} 已核定生效并热同步至数据面`)
+    await loadAll()
+  } finally {
+    saving.value = false
+  }
+}
+
+async function rejectSub(sub: SubscriptionItem) {
+  const { value } = await ElMessageBox.prompt('请填写拒绝原因，申请人会在 Portal 看到。', '拒绝订阅', {
+    confirmButtonText: '确认拒绝', cancelButtonText: '取消', inputPlaceholder: '拒绝原因',
+    inputValidator: (value) => Boolean(value?.trim()) || '必须填写拒绝原因',
+  })
+  await consoleApi.post(`/v1/subscriptions/${sub.id}/reject`, null, { params: { comment: value } })
+  ElMessage.success('订阅已拒绝')
   await loadAll()
 }
 
 async function revokeSub(sub: SubscriptionItem) {
-  await consoleApi.post(`/v1/subscriptions/${sub.id}/revoke`)
+  const { value } = await ElMessageBox.prompt('吊销后调用会立即被拒绝。请填写吊销原因。', '吊销订阅', {
+    type: 'warning', confirmButtonText: '确认吊销', cancelButtonText: '取消',
+    inputValidator: (value) => Boolean(value?.trim()) || '必须填写吊销原因',
+  })
+  await consoleApi.post(`/v1/subscriptions/${sub.id}/revoke`, null, { params: { comment: value } })
   ElMessage.warning(`订阅 #${sub.id} 已吊销`)
   await loadAll()
 }
@@ -168,6 +218,10 @@ async function submitRateLimit() {
 function editCircuitBreaker(row: CircuitBreakerPolicyItem) {
   cbForm.targetType = row.targetType
   cbForm.targetId = row.targetId
+  cbForm.slidingWindowType = row.slidingWindowType
+  cbForm.slidingWindowSize = row.slidingWindowSize
+  cbForm.minimumNumberOfCalls = row.minimumNumberOfCalls
+  cbForm.permittedCallsInHalfOpen = row.permittedCallsInHalfOpen
   cbForm.failureRateThreshold = Number(row.failureRateThreshold ?? 50)
   cbForm.slowCallRateThreshold = Number(row.slowCallRateThreshold ?? 60)
   cbForm.slowCallDurationMs = row.slowCallDurationMs ?? 2000
@@ -180,6 +234,10 @@ function editCircuitBreaker(row: CircuitBreakerPolicyItem) {
 function resetCircuitBreaker() {
   cbForm.targetType = 'DATA_API'
   cbForm.targetId = apis.value[0]?.id || 1
+  cbForm.slidingWindowType = 'COUNT_BASED'
+  cbForm.slidingWindowSize = 20
+  cbForm.minimumNumberOfCalls = 10
+  cbForm.permittedCallsInHalfOpen = 5
   cbForm.failureRateThreshold = 50
   cbForm.slowCallRateThreshold = 60
   cbForm.slowCallDurationMs = 2000
@@ -190,6 +248,14 @@ function resetCircuitBreaker() {
 }
 
 async function submitCircuitBreaker() {
+  if (cbForm.fallbackType === 'STATIC_JSON') {
+    try {
+      JSON.parse(cbForm.fallbackPayload)
+    } catch {
+      ElMessage.warning('静态兜底内容必须是合法 JSON')
+      return
+    }
+  }
   const payload = {
     ...cbForm,
     slowCallRateThreshold: cbForm.targetType === 'DATA_API' ? cbForm.slowCallRateThreshold : null,
@@ -200,13 +266,19 @@ async function submitCircuitBreaker() {
   await loadAll()
 }
 
-onMounted(loadAll)
+watch(() => session.currentWorkspaceId, loadAll, { immediate: true })
+watch(() => rlForm.targetType, () => {
+  rlForm.targetId = rlTargetOptions.value[0]?.id || 1
+})
+watch(() => cbForm.targetType, () => {
+  cbForm.targetId = cbTargetOptions.value[0]?.id || 1
+})
 </script>
 
 <template>
   <el-card shadow="never">
     <el-tabs v-model="activeTab">
-      <!-- Tab 1: Split Subscription Approval Workbench (Zero Modals!) -->
+      <!-- Tab 1: Split Subscription Approval Workbench -->
       <el-tab-pane label="版本订阅审批（Subscription）" name="subscriptions">
         <div class="tab-bar">
           <el-radio-group v-model="subStatusFilter" size="small">
@@ -214,6 +286,7 @@ onMounted(loadAll)
             <el-radio-button value="PENDING">待审批 ({{ subscriptions.filter((s) => s.status === 'PENDING').length }})</el-radio-button>
             <el-radio-button value="APPROVED">已生效</el-radio-button>
             <el-radio-button value="REVOKED">已吊销</el-radio-button>
+            <el-radio-button value="REJECTED">已拒绝</el-radio-button>
           </el-radio-group>
           <span class="hint">点击左侧任意订阅记录，在右侧直接核定配额或吊销，无需反复开关弹窗</span>
         </div>
@@ -227,8 +300,12 @@ onMounted(loadAll)
             empty-text="暂无版本订阅记录"
           >
             <el-table-column prop="id" label="ID" width="66" />
-            <el-table-column prop="appId" label="应用" width="76" />
-            <el-table-column prop="apiVersionId" label="API版本" width="88" />
+            <el-table-column label="应用" min-width="170">
+              <template #default="{ row }">{{ appLabel(row.appId) }}</template>
+            </el-table-column>
+            <el-table-column label="Data API" min-width="170">
+              <template #default="{ row }">{{ apiLabel(row.apiId) }}</template>
+            </el-table-column>
             <el-table-column prop="versionTag" label="Tag" width="66" />
             <el-table-column prop="approvedQps" label="核定QPS" width="90">
               <template #default="{ row }">
@@ -258,14 +335,14 @@ onMounted(loadAll)
                 <el-button size="small" plain @click="applyRequestedValues">套用申请值</el-button>
               </div>
               <el-descriptions :column="2" size="small" border style="margin-bottom: 14px">
-                <el-descriptions-item label="申请应用 ID">{{ currentSub.appId }}</el-descriptions-item>
-                <el-descriptions-item label="API 版本">{{ currentSub.apiVersionId }} ({{ currentSub.versionTag }})</el-descriptions-item>
+                <el-descriptions-item label="申请应用">{{ appLabel(currentSub.appId) }}</el-descriptions-item>
+                <el-descriptions-item label="API 版本">{{ apiLabel(currentSub.apiId) }} · {{ currentSub.versionTag }}</el-descriptions-item>
                 <el-descriptions-item label="申请 QPS">{{ currentSub.requestedQps ?? '未填' }}</el-descriptions-item>
                 <el-descriptions-item label="申请日配额">{{ currentSub.requestedDailyQuota ?? '未填' }}</el-descriptions-item>
                 <el-descriptions-item label="申请理由" :span="2">{{ currentSub.applyReason || '无' }}</el-descriptions-item>
               </el-descriptions>
 
-              <el-form :model="approveForm" label-position="top" size="default">
+              <el-form :model="approveForm" label-position="top" size="default" :disabled="!session.canManageCurrentWorkspace">
                 <el-form-item label="核定 QPS">
                   <div class="quota-row">
                     <el-input-number v-model="approveForm.approvedQps" :min="1" :disabled="approveForm.unlimitedQps" />
@@ -295,8 +372,11 @@ onMounted(loadAll)
                   <el-button v-if="currentSub.status === 'APPROVED'" type="danger" plain @click="revokeSub(currentSub)">
                     吊销订阅
                   </el-button>
-                  <el-button type="primary" @click="submitApprove">
-                    {{ currentSub.status === 'PENDING' ? '审批通过并生效' : '更新核定额度' }}
+                  <el-button v-if="currentSub.status === 'PENDING'" type="danger" plain @click="rejectSub(currentSub)">
+                    拒绝申请
+                  </el-button>
+                  <el-button type="primary" :loading="saving" @click="submitApprove">
+                    {{ currentSub.status === 'PENDING' ? '审批通过并生效' : currentSub.status === 'APPROVED' ? '更新核定额度' : '重新审批开通' }}
                   </el-button>
                 </div>
               </el-form>
@@ -328,7 +408,7 @@ onMounted(loadAll)
 
           <div class="side-editor">
             <div class="editor-head"><span>配置五层 QPS 限流</span></div>
-            <el-form :model="rlForm" label-position="top">
+            <el-form :model="rlForm" label-position="top" :disabled="!session.canManageCurrentWorkspace">
               <el-form-item label="限流层级">
                 <el-select v-model="rlForm.targetType" style="width: 100%">
                   <el-option value="PHYSICAL_ENDPOINT" label="PHYSICAL_ENDPOINT（物理实例 · 超管）" />
@@ -388,7 +468,7 @@ onMounted(loadAll)
 
           <div class="side-editor">
             <div class="editor-head"><span>配置正交两级熔断策略</span></div>
-            <el-form :model="cbForm" label-position="top">
+            <el-form :model="cbForm" label-position="top" :disabled="!session.canManageCurrentWorkspace">
               <el-form-item label="熔断层级">
                 <el-radio-group v-model="cbForm.targetType">
                   <el-radio-button value="DATA_API">DATA_API（单接口）</el-radio-button>
@@ -402,6 +482,10 @@ onMounted(loadAll)
                 <el-input-number v-else v-model="cbForm.targetId" :min="1" style="width: 100%" />
               </el-form-item>
               <div class="two-col">
+                <el-form-item label="滑动窗口大小"><el-input-number v-model="cbForm.slidingWindowSize" :min="2" style="width: 100%" /></el-form-item>
+                <el-form-item label="最小统计调用数"><el-input-number v-model="cbForm.minimumNumberOfCalls" :min="1" style="width: 100%" /></el-form-item>
+              </div>
+              <div class="two-col">
                 <el-form-item label="错误率阈值 (%)"><el-input-number v-model="cbForm.failureRateThreshold" :min="1" :max="100" style="width: 100%" /></el-form-item>
                 <el-form-item label="冷却期 (ms)"><el-input-number v-model="cbForm.waitDurationInOpenMs" :min="1000" :step="5000" style="width: 100%" /></el-form-item>
               </div>
@@ -409,6 +493,9 @@ onMounted(loadAll)
                 <el-form-item label="慢调用率 (%)"><el-input-number v-model="cbForm.slowCallRateThreshold" :min="1" :max="100" style="width: 100%" /></el-form-item>
                 <el-form-item label="慢调用阈值 (ms)"><el-input-number v-model="cbForm.slowCallDurationMs" :min="100" :step="500" style="width: 100%" /></el-form-item>
               </div>
+              <el-form-item label="半开状态探测调用数">
+                <el-input-number v-model="cbForm.permittedCallsInHalfOpen" :min="1" style="width: 100%" />
+              </el-form-item>
               <el-form-item label="降级策略">
                 <el-select v-model="cbForm.fallbackType" style="width: 100%">
                   <el-option value="FAIL_FAST" label="FAIL_FAST（返回 503）" />

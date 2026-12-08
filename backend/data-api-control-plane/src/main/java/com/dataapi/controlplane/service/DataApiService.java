@@ -1,12 +1,14 @@
 package com.dataapi.controlplane.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.dataapi.common.error.BusinessException;
 import com.dataapi.common.error.ErrorCode;
 import com.dataapi.common.masking.MaskingService;
 import com.dataapi.common.masking.MaskingService.MaskingDiagnostic;
 import com.dataapi.common.masking.MaskingService.MaskingResult;
 import com.dataapi.common.masking.MaskingService.MaskingRule;
+import com.dataapi.common.validation.ParamSchemaValidator;
 import com.dataapi.controlplane.sync.TransactionalSyncPublisher;
 import com.dataapi.datasource.executor.ElasticsearchQueryExecutor;
 import com.dataapi.datasource.executor.MySqlExecutionTracker;
@@ -14,10 +16,12 @@ import com.dataapi.datasource.executor.MySqlQueryExecutor;
 import com.dataapi.datasource.model.DatasourceModels.*;
 import com.dataapi.datasource.pool.DatasourcePoolManager;
 import com.dataapi.datasource.security.SqlSecurityAuditor;
+import com.dataapi.domain.entity.ApiCategory;
 import com.dataapi.domain.entity.ApiVersion;
 import com.dataapi.domain.entity.DataApi;
 import com.dataapi.domain.entity.DatasourceEntity;
 import com.dataapi.domain.entity.PhysicalEndpoint;
+import com.dataapi.domain.mapper.ApiCategoryMapper;
 import com.dataapi.domain.mapper.ApiVersionMapper;
 import com.dataapi.domain.mapper.DataApiMapper;
 import com.dataapi.domain.mapper.DatasourceMapper;
@@ -43,7 +47,10 @@ import java.util.*;
 @RequiredArgsConstructor
 public class DataApiService {
 
+    public static final String DEFAULT_CATEGORY = "未分类";
+
     private final DataApiMapper dataApiMapper;
+    private final ApiCategoryMapper apiCategoryMapper;
     private final ApiVersionMapper apiVersionMapper;
     private final DatasourceMapper datasourceMapper;
     private final PhysicalEndpointMapper physicalEndpointMapper;
@@ -53,6 +60,7 @@ public class DataApiService {
     private final ElasticsearchQueryExecutor esExecutor;
     private final SqlSecurityAuditor sqlAuditor;
     private final MaskingService maskingService;
+    private final ParamSchemaValidator paramSchemaValidator;
     private final TransactionalSyncPublisher syncPublisher;
     private final ObjectMapper objectMapper;
 
@@ -72,9 +80,60 @@ public class DataApiService {
     }
 
     public List<DataApi> listApis(Long workspaceId) {
-        return dataApiMapper.selectList(new LambdaQueryWrapper<DataApi>()
+        return listApis(workspaceId, null);
+    }
+
+    public List<DataApi> listApis(Long workspaceId, String category) {
+        LambdaQueryWrapper<DataApi> qw = new LambdaQueryWrapper<DataApi>()
                 .eq(DataApi::getWorkspaceId, workspaceId)
-                .orderByDesc(DataApi::getId));
+                .orderByDesc(DataApi::getId);
+        if (category != null && !category.isBlank()) {
+            qw.eq(DataApi::getCategory, category.trim());
+        }
+        return dataApiMapper.selectList(qw);
+    }
+
+    public List<ApiCategory> listCategories() {
+        return apiCategoryMapper.selectList(new LambdaQueryWrapper<ApiCategory>()
+                .orderByAsc(ApiCategory::getSortOrder)
+                .orderByAsc(ApiCategory::getId));
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ApiCategory createCategory(String name, String description, Integer sortOrder, Long operatorId) {
+        String normalized = normalizeCategoryName(name);
+        if (DEFAULT_CATEGORY.equals(normalized)) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "分类名称不能为空或使用保留名称「未分类」");
+        }
+        String cleanDesc = description != null ? description.trim() : null;
+        int order = sortOrder != null ? sortOrder : 100;
+        ApiCategory existing = apiCategoryMapper.selectIncludingDeleted(normalized);
+        if (existing != null) {
+            if (existing.getDeleted() == null || existing.getDeleted() == 0) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID, "分类「" + normalized + "」已存在");
+            }
+            apiCategoryMapper.restore(existing.getId(), cleanDesc, order, operatorId);
+            return apiCategoryMapper.selectById(existing.getId());
+        }
+        ApiCategory cat = new ApiCategory();
+        cat.setName(normalized);
+        cat.setDescription(cleanDesc);
+        cat.setSortOrder(order);
+        cat.setCreatedBy(operatorId);
+        apiCategoryMapper.insert(cat);
+        return cat;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void deleteCategory(Long categoryId) {
+        ApiCategory cat = apiCategoryMapper.selectById(categoryId);
+        if (cat == null) {
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Category not found: " + categoryId);
+        }
+        dataApiMapper.update(null, new LambdaUpdateWrapper<DataApi>()
+                .eq(DataApi::getCategory, cat.getName())
+                .set(DataApi::getCategory, DEFAULT_CATEGORY));
+        apiCategoryMapper.deleteById(categoryId);
     }
 
     public List<ApiVersion> listVersions(Long apiId) {
@@ -86,11 +145,19 @@ public class DataApiService {
     @Transactional(rollbackFor = Exception.class)
     public DataApi createApi(Long workspaceId, String code, String name, String description,
                              String httpMethod, String apiPath, String accessLevel, Long operatorId) {
+        return createApi(workspaceId, code, name, description, null, httpMethod, apiPath, accessLevel, operatorId);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DataApi createApi(Long workspaceId, String code, String name, String description, String category,
+                             String httpMethod, String apiPath, String accessLevel, Long operatorId) {
+        String normalizedCategory = ensureCategoryExists(normalizeCategoryName(category), operatorId);
         DataApi api = new DataApi();
         api.setWorkspaceId(workspaceId);
         api.setCode(code);
         api.setName(name);
         api.setDescription(description);
+        api.setCategory(normalizedCategory);
         api.setHttpMethod(httpMethod.toUpperCase(Locale.ROOT));
         api.setApiPath(apiPath.startsWith("/") ? apiPath : "/" + apiPath);
         api.setAccessLevel(accessLevel != null ? accessLevel : "RESTRICTED");
@@ -102,6 +169,12 @@ public class DataApiService {
 
     @Transactional(rollbackFor = Exception.class)
     public DataApi updateApiMetadata(Long apiId, String name, String description, String httpMethod, String apiPath) {
+        return updateApiMetadata(apiId, name, description, null, httpMethod, apiPath, null);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public DataApi updateApiMetadata(Long apiId, String name, String description, String category,
+                                     String httpMethod, String apiPath, Long operatorId) {
         DataApi api = requireApi(apiId);
         if (api.getFirstPublishedAt() != null) {
             if ((httpMethod != null && !api.getHttpMethod().equalsIgnoreCase(httpMethod))
@@ -115,8 +188,43 @@ public class DataApiService {
         }
         if (name != null) api.setName(name);
         if (description != null) api.setDescription(description);
+        if (category != null) {
+            String normalizedCategory = ensureCategoryExists(normalizeCategoryName(category), operatorId);
+            api.setCategory(normalizedCategory);
+        }
         dataApiMapper.updateById(api);
         return api;
+    }
+
+    private String normalizeCategoryName(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_CATEGORY;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > 64) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "API 分类名称不能超过 64 个字符");
+        }
+        return trimmed;
+    }
+
+    private String ensureCategoryExists(String categoryName, Long operatorId) {
+        if (DEFAULT_CATEGORY.equals(categoryName)) {
+            return DEFAULT_CATEGORY;
+        }
+        ApiCategory existing = apiCategoryMapper.selectIncludingDeleted(categoryName);
+        if (existing != null) {
+            if (existing.getDeleted() != null && existing.getDeleted() != 0) {
+                apiCategoryMapper.restore(existing.getId(), existing.getDescription(),
+                        existing.getSortOrder() != null ? existing.getSortOrder() : 100, operatorId);
+            }
+            return existing.getName();
+        }
+        ApiCategory cat = new ApiCategory();
+        cat.setName(categoryName);
+        cat.setSortOrder(100);
+        cat.setCreatedBy(operatorId);
+        apiCategoryMapper.insert(cat);
+        return cat.getName();
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -124,8 +232,21 @@ public class DataApiService {
                                          String datasetName, String wizardConfigJson, String queryTemplate,
                                          String paramSchemaJson, String guardrailConfigJson, String cacheConfigJson,
                                          String maskingRulesJson, Long operatorId) {
-        requireApi(apiId);
+        return createDraftVersion(apiId, datasourceId, versionTag, queryMode, datasetName, wizardConfigJson,
+                queryTemplate, paramSchemaJson, null, guardrailConfigJson, cacheConfigJson, maskingRulesJson, operatorId);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ApiVersion createDraftVersion(Long apiId, Long datasourceId, String versionTag, String queryMode,
+                                         String datasetName, String wizardConfigJson, String queryTemplate,
+                                         String paramSchemaJson, String responseSchemaJson, String guardrailConfigJson,
+                                         String cacheConfigJson, String maskingRulesJson, Long operatorId) {
+        DataApi api = requireApi(apiId);
+        parseMaskingRules(maskingRulesJson);
+        validateJson(paramSchemaJson, "param_schema");
+        validateJson(responseSchemaJson, "response_schema");
         DatasourceEntity ds = requireDatasource(datasourceId);
+        requireSameWorkspace(api, ds);
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
         Set<String> referenced = extractAndValidateDatasets(ds.getType(), queryMode, datasetName, queryTemplate, allowed);
 
@@ -140,6 +261,7 @@ public class DataApiService {
         ver.setWizardConfig(wizardConfigJson);
         ver.setQueryTemplate(queryTemplate);
         ver.setParamSchema(paramSchemaJson);
+        ver.setResponseSchema(responseSchemaJson);
         ver.setGuardrailConfig(guardrailConfigJson != null ? guardrailConfigJson : toJson(new GuardrailConfig()));
         ver.setCacheConfig(cacheConfigJson != null ? cacheConfigJson : toJson(new CacheConfig()));
         ver.setCacheEpoch(1L);
@@ -150,8 +272,101 @@ public class DataApiService {
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public ApiVersion publishVersion(Long versionId, Long operatorId) {
+    public ApiVersion updateDraftVersion(Long versionId, Long datasourceId, String versionTag, String queryMode,
+                                         String datasetName, String wizardConfigJson, String queryTemplate,
+                                         String paramSchemaJson, String responseSchemaJson, String guardrailConfigJson,
+                                         String cacheConfigJson, String maskingRulesJson) {
+        ApiVersion ver = apiVersionMapper.selectByIdForUpdate(versionId);
+        if (ver == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Version not found");
+        if (!"DRAFT".equals(ver.getStatus())) {
+            throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION, "Only DRAFT versions can be edited");
+        }
+        DataApi api = requireApi(ver.getApiId());
+        DatasourceEntity ds = requireDatasource(datasourceId);
+        requireSameWorkspace(api, ds);
+        parseMaskingRules(maskingRulesJson);
+        validateJson(paramSchemaJson, "param_schema");
+        validateJson(responseSchemaJson, "response_schema");
+        Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
+        Set<String> referenced = extractAndValidateDatasets(ds.getType(), queryMode, datasetName, queryTemplate, allowed);
+        ver.setDatasourceId(datasourceId);
+        ver.setVersionTag(versionTag);
+        ver.setQueryMode(queryMode.toUpperCase(Locale.ROOT));
+        ver.setDatasetName(datasetName);
+        ver.setReferencedDatasets(toJson(new ArrayList<>(referenced)));
+        ver.setWizardConfig(wizardConfigJson);
+        ver.setQueryTemplate(queryTemplate);
+        ver.setParamSchema(paramSchemaJson);
+        ver.setResponseSchema(responseSchemaJson);
+        ver.setGuardrailConfig(guardrailConfigJson != null ? guardrailConfigJson : toJson(new GuardrailConfig()));
+        ver.setCacheConfig(cacheConfigJson != null ? cacheConfigJson : toJson(new CacheConfig()));
+        ver.setMaskingRules(maskingRulesJson);
+        int updated = apiVersionMapper.update(null, new LambdaUpdateWrapper<ApiVersion>()
+                .eq(ApiVersion::getId, versionId)
+                .eq(ApiVersion::getStatus, "DRAFT")
+                .set(ApiVersion::getDatasourceId, ver.getDatasourceId())
+                .set(ApiVersion::getVersionTag, ver.getVersionTag())
+                .set(ApiVersion::getQueryMode, ver.getQueryMode())
+                .set(ApiVersion::getDatasetName, ver.getDatasetName())
+                .set(ApiVersion::getReferencedDatasets, ver.getReferencedDatasets())
+                .set(ApiVersion::getWizardConfig, ver.getWizardConfig())
+                .set(ApiVersion::getQueryTemplate, ver.getQueryTemplate())
+                .set(ApiVersion::getParamSchema, ver.getParamSchema())
+                .set(ApiVersion::getResponseSchema, ver.getResponseSchema())
+                .set(ApiVersion::getGuardrailConfig, ver.getGuardrailConfig())
+                .set(ApiVersion::getCacheConfig, ver.getCacheConfig())
+                .set(ApiVersion::getMaskingRules, ver.getMaskingRules()));
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION, "Draft changed concurrently; reload and retry");
+        }
+        return ver;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ApiVersion changeVersionStatus(Long versionId, String targetStatus) {
+        ApiVersion ver = apiVersionMapper.selectByIdForUpdate(versionId);
+        if (ver == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Version not found");
+        String current = ver.getStatus();
+        String target = targetStatus.toUpperCase(Locale.ROOT);
+        boolean allowed = switch (target) {
+            case "DEPRECATED" -> "PUBLISHED".equals(current);
+            case "OFFLINE" -> "PUBLISHED".equals(current) || "DEPRECATED".equals(current);
+            case "PUBLISHED" -> "DEPRECATED".equals(current) || "OFFLINE".equals(current);
+            default -> false;
+        };
+        if (!allowed) {
+            throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION,
+                    "Unsupported API Version transition: " + current + " -> " + target);
+        }
+        int updated = apiVersionMapper.update(null, new LambdaUpdateWrapper<ApiVersion>()
+                .eq(ApiVersion::getId, versionId)
+                .eq(ApiVersion::getStatus, current)
+                .set(ApiVersion::getStatus, target)
+                .setSql("cache_epoch = COALESCE(cache_epoch, 1) + 1"));
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION, "API Version changed concurrently; reload and retry");
+        }
+        ver = apiVersionMapper.selectById(versionId);
+        syncPublisher.recordAndSchedulePublish("API_VERSION", ver.getId(), "UPSERT");
+        return ver;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ApiVersion clearVersionCache(Long versionId) {
         ApiVersion ver = apiVersionMapper.selectById(versionId);
+        if (ver == null) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Version not found");
+        int updated = apiVersionMapper.update(null, new LambdaUpdateWrapper<ApiVersion>()
+                .eq(ApiVersion::getId, versionId)
+                .setSql("cache_epoch = COALESCE(cache_epoch, 1) + 1"));
+        if (updated != 1) throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Version not found");
+        ver = apiVersionMapper.selectById(versionId);
+        syncPublisher.recordAndSchedulePublish("API_VERSION", ver.getId(), "UPSERT");
+        return ver;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public ApiVersion publishVersion(Long versionId, Long operatorId) {
+        ApiVersion ver = apiVersionMapper.selectByIdForUpdate(versionId);
         if (ver == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Version not found: " + versionId);
         }
@@ -171,7 +386,16 @@ public class DataApiService {
         ver.setStatus("PUBLISHED");
         ver.setPublishedAt(LocalDateTime.now());
         ver.setPublishedBy(operatorId);
-        apiVersionMapper.updateById(ver);
+        int updated = apiVersionMapper.update(null, new LambdaUpdateWrapper<ApiVersion>()
+                .eq(ApiVersion::getId, versionId)
+                .eq(ApiVersion::getStatus, "DRAFT")
+                .set(ApiVersion::getReferencedDatasets, ver.getReferencedDatasets())
+                .set(ApiVersion::getStatus, "PUBLISHED")
+                .set(ApiVersion::getPublishedAt, ver.getPublishedAt())
+                .set(ApiVersion::getPublishedBy, operatorId));
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION, "Draft changed concurrently; reload and retry");
+        }
 
         DataApi api = requireApi(ver.getApiId());
         if (api.getFirstPublishedAt() == null) {
@@ -203,6 +427,7 @@ public class DataApiService {
                 dryRunMaxRows));
 
         Map<String, Object> safeParams = new HashMap<>(params != null ? params : Map.of());
+        paramSchemaValidator.validateAndApplyDefaults(ver.getParamSchema(), safeParams);
         safeParams.put("pageSize", Math.min(
                 safeParams.get("pageSize") != null ? Integer.parseInt(String.valueOf(safeParams.get("pageSize"))) : 20,
                 dryRunMaxRows));
@@ -210,21 +435,23 @@ public class DataApiService {
         PhysicalEndpoint pe = physicalEndpointMapper.selectById(ds.getPhysicalEndpointId());
         int physicalCap = pe != null && pe.getMaxClusterConcurrent() != null ? pe.getMaxClusterConcurrent() : 40;
         int dryRunCap = pe != null && pe.getDryRunMaxConcurrent() != null ? pe.getDryRunMaxConcurrent() : 4;
+        int maxOriginExecMs = pe != null && pe.getMaxQueryExecutionMs() != null ? pe.getMaxQueryExecutionMs() : 30000;
         String dryRunId = "dryrun-" + UUID.randomUUID();
-        MySqlExecutionTracker mysqlTracker = new MySqlExecutionTracker(dryRunId);
+        MySqlExecutionTracker mysqlTracker = new MySqlExecutionTracker(
+                dryRunId, () -> poolManager.openMySqlControlConnection(ds));
         // Count Dry-Run inside the Physical Endpoint's global concurrency budget AND enforce real origin cancel+confirm!
         QueryExecutionResult execResult = concurrencyLeaseManager.executeBounded(
                 ds.getPhysicalEndpointId(), physicalCap,
                 -ds.getPhysicalEndpointId(), dryRunCap,
-                dryRunMaxTimeoutMs, dryRunMaxTimeoutMs,
+                dryRunMaxTimeoutMs, maxOriginExecMs,
                 () -> {
                     if ("MYSQL".equalsIgnoreCase(ds.getType())) {
                         var pool = poolManager.getOrCreateMySqlPool(ds, Math.max(2, dryRunCap));
                         if ("WIZARD".equalsIgnoreCase(ver.getQueryMode())) {
                             WizardConfig wizard = fromJson(ver.getWizardConfig(), WizardConfig.class);
-                            return mySqlExecutor.executeWizard(pool, wizard, safeParams, allowed, guardrails, dryRunMaxTimeoutMs, mysqlTracker);
+                            return mySqlExecutor.executeWizard(pool, wizard, safeParams, allowed, guardrails, maxOriginExecMs, mysqlTracker);
                         }
-                        return mySqlExecutor.executeTemplate(pool, ver.getQueryTemplate(), safeParams, allowed, guardrails, dryRunMaxTimeoutMs, mysqlTracker);
+                        return mySqlExecutor.executeTemplate(pool, ver.getQueryTemplate(), safeParams, allowed, guardrails, maxOriginExecMs, mysqlTracker);
                     } else {
                         var esClient = poolManager.getOrCreateEsClient(ds);
                         if ("WIZARD".equalsIgnoreCase(ver.getQueryMode())) {
@@ -281,6 +508,22 @@ public class DataApiService {
         }
     }
 
+    private void requireSameWorkspace(DataApi api, DatasourceEntity datasource) {
+        if (!api.getWorkspaceId().equals(datasource.getWorkspaceId())) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "Data API and Datasource must belong to the same Workspace");
+        }
+    }
+
+    private void validateJson(String json, String field) {
+        if (json == null || json.isBlank()) return;
+        try {
+            objectMapper.readTree(json);
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "Invalid " + field + " JSON");
+        }
+    }
+
     private DataApi requireApi(Long apiId) {
         DataApi api = dataApiMapper.selectById(apiId);
         if (api == null) {
@@ -328,7 +571,8 @@ public class DataApiService {
         try {
             return objectMapper.readValue(json, new TypeReference<>() {});
         } catch (Exception e) {
-            return List.of();
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "Invalid masking_rules definition: " + e.getMessage());
         }
     }
 }

@@ -22,7 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Isolated authentication endpoints for Console (/console-api/auth/*) and Portal (/portal-api/auth/*).
+ * Authentication endpoints for the unified Console UI and backward-compatible Portal session scope.
  */
 @RestController
 @RequiredArgsConstructor
@@ -42,14 +42,6 @@ public class ConsoleAuthController {
     @PostMapping("/console-api/auth/login")
     public ApiResponse<Map<String, Object>> consoleLogin(@RequestBody LoginRequest req) {
         SysUser user = verifyCredentials(req);
-        // Require SUPER_ADMIN or membership in at least one Workspace to log into Console
-        if (!authz.isSuperAdmin(user)) {
-            long count = workspaceMemberMapper.selectCount(new LambdaQueryWrapper<WorkspaceMember>()
-                    .eq(WorkspaceMember::getUserId, user.getId()));
-            if (count == 0) {
-                throw new BusinessException(ErrorCode.FORBIDDEN, "User has no Console workspace membership");
-            }
-        }
         SessionScopes.CONSOLE.login(user.getId());
         return ApiResponse.ok(UUID.randomUUID().toString(), buildLoginPayload(SessionScopes.CONSOLE.getTokenValue(), user));
     }
@@ -73,7 +65,11 @@ public class ConsoleAuthController {
                 "username", user.getUsername(),
                 "displayName", user.getDisplayName(),
                 "platformRole", user.getPlatformRole(),
-                "workspaces", workspaces
+                "workspaces", workspaces,
+                "workspaceRoles", workspaceMemberMapper.selectList(new LambdaQueryWrapper<WorkspaceMember>()
+                                .eq(WorkspaceMember::getUserId, user.getId())).stream()
+                        .collect(java.util.stream.Collectors.toMap(WorkspaceMember::getWorkspaceId,
+                                WorkspaceMember::getRole, (first, second) -> first))
         ));
     }
 

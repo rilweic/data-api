@@ -21,6 +21,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -239,6 +240,99 @@ class M2GovernanceFaultInjectionTest {
     }
 
     @Test
+    void continuityProbeRestoresEpochAndDrainBeforeAnotherReplicaCanAcquire() throws Exception {
+        StringRedisTemplate redis = createRedisTemplate();
+        Long peId = 99_201L;
+        Long dsId = 99_301L;
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
+
+        try (PhysicalConcurrencyLeaseManager activeReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
+            activeReplica.seedFreshEndpointEpochIfAbsent(peId);
+            CountDownLatch workerStarted = new CountDownLatch(1);
+            CountDownLatch finishWorker = new CountDownLatch(1);
+            AtomicReference<Throwable> workerError = new AtomicReference<>();
+            Thread worker = new Thread(() -> {
+                try {
+                    activeReplica.executeBounded(peId, 2, dsId, 2, 10_000L, 6000L, () -> {
+                        workerStarted.countDown();
+                        try {
+                            finishWorker.await(8, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return "done";
+                    }, null);
+                } catch (Throwable error) {
+                    workerError.set(error);
+                }
+            });
+            worker.start();
+            assertThat(workerStarted.await(2, TimeUnit.SECONDS)).isTrue();
+
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
+            activeReplica.probeActiveEndpointsContinuity();
+
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId))).isNotNull();
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId))).isNotNull();
+            try (PhysicalConcurrencyLeaseManager otherReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
+                assertThatThrownBy(() -> otherReplica.executeBounded(
+                        peId, 2, dsId, 2, 1000L, 6000L, () -> "must-not-acquire", null))
+                        .isInstanceOf(BusinessException.class)
+                        .extracting(error -> ((BusinessException) error).getErrorCode())
+                        .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+            } finally {
+                finishWorker.countDown();
+                worker.join(5000);
+            }
+            assertThat(workerError.get()).isNull();
+            activeReplica.clearSharedDrainIfDrained(peId);
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
+        }
+    }
+
+    @Test
+    void redisMasterFailoverWithRetainedEpochAndLostSlotsStillDrains() {
+        StringRedisTemplate redis = createRedisTemplate();
+        Long peId = 99_401L;
+        Long dsId = 99_501L;
+        redis.delete(List.of(
+                PhysicalConcurrencyLeaseManager.physicalKey(peId),
+                PhysicalConcurrencyLeaseManager.physicalDrainKey(peId),
+                PhysicalConcurrencyLeaseManager.physicalEpochKey(peId),
+                PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId),
+                PhysicalConcurrencyLeaseManager.datasourceKey(dsId)));
+        AtomicReference<String> topology = new AtomicReference<>("master-a");
+
+        try (PhysicalConcurrencyLeaseManager oldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L, topology::get);
+             PhysicalConcurrencyLeaseManager coldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L, topology::get)) {
+            oldReplica.seedFreshEndpointEpochIfAbsent(peId);
+            assertThat(oldReplica.executeBounded(peId, 1, dsId, 1, 1000L, 5000L,
+                    () -> "old-primary", null)).isEqualTo("old-primary");
+            String oldEpoch = redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+
+            topology.set("master-b");
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
+
+            assertThatThrownBy(() -> coldReplica.executeBounded(
+                    peId, 1, dsId, 1, 1000L, 5000L, () -> "must-not-run", null))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(error -> ((BusinessException) error).getErrorCode())
+                    .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId)))
+                    .isNotEqualTo(oldEpoch);
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId))).isNotNull();
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId)))
+                    .isEqualTo("master-b");
+        }
+    }
+
+    @Test
     void disabledCircuitBreakerPolicyNeverFallsBackToDefaultBreaker() {
         OrthogonalResilienceManager manager = new OrthogonalResilienceManager();
         CircuitBreakerPolicy disabledApiPolicy = new CircuitBreakerPolicy();
@@ -422,6 +516,155 @@ class M2GovernanceFaultInjectionTest {
             redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
             redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
             assertThat(replica2.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 5000L, () -> "r2-ok", null)).isEqualTo("r2-ok");
+        }
+    }
+
+    @Test
+    void renewalStallPastTtlWithIntactEpochTriggersAtomicDrainAndProtectsRealMysqlCap() throws Exception {
+        StringRedisTemplate redis = createRedisTemplate();
+        Long peId = 88_501L;
+        Long dsA = 88_601L;
+        Long dsDryRun = -peId;
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceDrainKey(dsA));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsDryRun));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceDrainKey(dsDryRun));
+
+        String jdbcUrl = "jdbc:mysql://127.0.0.1:13306/data_api_platform?useSSL=false&allowPublicKeyRetrieval=true";
+        String queryTag = "data_api_ttl_stall_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        int hardCap = 2;
+
+        // Lease TTL = 1500ms; Replica 1 & Dry-Run will lose Redis renewal > 1500ms while Redis epoch stays 100% INTACT!
+        try (PhysicalConcurrencyLeaseManager replica1 = new PhysicalConcurrencyLeaseManager(redis, 1500L);
+             PhysicalConcurrencyLeaseManager dryRunMgr = new PhysicalConcurrencyLeaseManager(redis, 1500L);
+             PhysicalConcurrencyLeaseManager replica2 = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
+            replica1.seedFreshEndpointEpochIfAbsent(peId);
+            String initialEpoch = redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+            assertThat(initialEpoch).isNotBlank();
+
+            CountDownLatch r1EnteredSql = new CountDownLatch(1);
+            CountDownLatch drEnteredSql = new CountDownLatch(1);
+            AtomicInteger maxObservedMysqlConcurrency = new AtomicInteger(0);
+            AtomicReference<Throwable> workerErr = new AtomicReference<>();
+
+            Thread dbSampler = new Thread(() -> {
+                try (Connection monitorConn = DriverManager.getConnection(jdbcUrl, "root", "root")) {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try (PreparedStatement ps = monitorConn.prepareStatement(
+                                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE ? AND INFO NOT LIKE '%PROCESSLIST%'")) {
+                            ps.setString(1, "%" + queryTag + "%");
+                            try (ResultSet rs = ps.executeQuery()) {
+                                if (rs.next()) {
+                                    maxObservedMysqlConcurrency.accumulateAndGet(rs.getInt(1), Math::max);
+                                }
+                            }
+                        }
+                        Thread.sleep(60);
+                    }
+                } catch (InterruptedException ignored) {
+                } catch (Exception e) {
+                    workerErr.compareAndSet(null, e);
+                }
+            });
+            dbSampler.setDaemon(true);
+            dbSampler.start();
+
+            // 1) Occupy both hardCap=2 slots with real MySQL SLEEP(3.2) queries
+            Thread t1 = new Thread(() -> {
+                try {
+                    replica1.executeBounded(peId, hardCap, dsA, hardCap, 10_000L, 6000L, () -> {
+                        try (Connection c = DriverManager.getConnection(jdbcUrl, "root", "root");
+                             Statement st = c.createStatement()) {
+                            r1EnteredSql.countDown();
+                            st.executeQuery("SELECT /* " + queryTag + " r1 */ SLEEP(3.2)");
+                            return "r1-ok";
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }, null);
+                } catch (Throwable t) {
+                    workerErr.compareAndSet(null, t);
+                }
+            });
+            Thread t2 = new Thread(() -> {
+                try {
+                    dryRunMgr.executeBounded(peId, hardCap, dsDryRun, 1, 10_000L, 6000L, () -> {
+                        try (Connection c = DriverManager.getConnection(jdbcUrl, "root", "root");
+                             Statement st = c.createStatement()) {
+                            drEnteredSql.countDown();
+                            st.executeQuery("SELECT /* " + queryTag + " dr */ SLEEP(3.2)");
+                            return "dr-ok";
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }, null);
+                } catch (Throwable t) {
+                    workerErr.compareAndSet(null, t);
+                }
+            });
+            t1.start();
+            t2.start();
+            assertThat(r1EnteredSql.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(drEnteredSql.await(3, TimeUnit.SECONDS)).isTrue();
+
+            // 2) Stall Redis renewals on Replica 1 & Dry-Run while Redis itself stays UP with the EXACT SAME epoch!
+            replica1.setSimulatedRedisOutage(true);
+            dryRunMgr.setSimulatedRedisOutage(true);
+
+            // Wait past the 1500ms lease TTL so both ZSET scores in Redis are strictly expired while MySQL queries STILL run
+            Thread.sleep(1850);
+
+            // Confirm epochKey is UNCHANGED and drainKey has NOT yet been armed by any watchdog
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId))).isEqualTo(initialEpoch);
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId))).isNull();
+
+            // 3) Healthy Replica 2 attempts admission BEFORE any watchdog recovers -> ACQUIRE_PE_LUA sees expired_removed > 0,
+            //    atomically arms shared drain, and rejects with 503 ENDPOINT_DRAINING without touching MySQL!
+            assertThatThrownBy(() -> replica2.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 6000L, () -> {
+                try (Connection c = DriverManager.getConnection(jdbcUrl, "root", "root");
+                     Statement st = c.createStatement()) {
+                    st.executeQuery("SELECT /* " + queryTag + " r2-breach */ SLEEP(1.0)");
+                    return "breach";
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }, null))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+
+            // Shared drain key is now armed in Redis, so a brand-new cold replica is ALSO blocked!
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId))).isNotNull();
+            try (PhysicalConcurrencyLeaseManager coldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
+                assertThatThrownBy(() -> coldReplica.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 6000L, () -> "cold-breach", null))
+                        .isInstanceOf(BusinessException.class)
+                        .extracting(e -> ((BusinessException) e).getErrorCode())
+                        .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+            }
+
+            // Let both real MySQL queries finish
+            t1.join(5000);
+            t2.join(5000);
+            dbSampler.interrupt();
+            dbSampler.join(1000);
+
+            assertThat(workerErr.get()).isNull();
+            assertThat(maxObservedMysqlConcurrency.get()).isBetween(1, hardCap);
+
+            // Restore & verify clean recovery after drain completes
+            replica1.setSimulatedRedisOutage(false);
+            dryRunMgr.setSimulatedRedisOutage(false);
+            replica1.clearSharedDrainIfDrained(peId);
+            dryRunMgr.clearSharedDrainIfDrained(peId);
+            replica2.clearSharedDrainIfDrained(peId);
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
+            redis.delete(PhysicalConcurrencyLeaseManager.datasourceDrainKey(dsA));
+            assertThat(replica2.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 6000L, () -> "recovered-after-ttl-stall", null))
+                    .isEqualTo("recovered-after-ttl-stall");
         }
     }
 }

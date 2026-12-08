@@ -48,12 +48,26 @@ export interface DatasourceItem {
   status: string
 }
 
+export interface ApiCategoryItem {
+  id: number
+  name: string
+  description?: string
+  sortOrder: number
+}
+
+export interface CatalogCategoryItem {
+  name: string
+  description?: string
+  count: number
+}
+
 export interface DataApiItem {
   id: number
   workspaceId: number
   code: string
   name: string
   description?: string
+  category?: string
   httpMethod: 'GET' | 'POST'
   apiPath: string
   accessLevel: 'OPEN' | 'RESTRICTED'
@@ -73,6 +87,7 @@ export interface ApiVersionItem {
   wizardConfig?: string
   queryTemplate?: string
   paramSchema?: string
+  responseSchema?: string
   guardrailConfig?: string
   cacheConfig?: string
   maskingRules?: string
@@ -202,11 +217,14 @@ export interface CatalogItem {
   workspaceCode: string
   name: string
   description?: string
+  category?: string
   httpMethod: 'GET' | 'POST'
   fullPath: string
   versionTag: string
   status: string
   accessLevel: string
+  subscriberCount?: number
+  hasMasking?: boolean
   publishedAt?: string
 }
 

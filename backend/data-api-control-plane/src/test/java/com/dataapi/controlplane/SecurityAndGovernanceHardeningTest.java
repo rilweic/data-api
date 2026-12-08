@@ -81,12 +81,18 @@ class SecurityAndGovernanceHardeningTest {
         bob.setStatus("ACTIVE");
         userMapper.insert(bob);
 
-        // 1. Ordinary Portal user without Workspace membership CANNOT log into Console (403)
-        ResponseEntity<Map> consoleLoginFail = restTemplate.postForEntity("/console-api/auth/login",
+        // 1. Ordinary developer without Workspace membership can use the unified login and Portal APIs
+        ResponseEntity<Map> consoleLoginOk = restTemplate.postForEntity("/console-api/auth/login",
                 Map.of("username", bobName, "password", "bobpass123"), Map.class);
-        assertThat(consoleLoginFail.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(consoleLoginOk.getStatusCode()).isEqualTo(HttpStatus.OK);
+        String bobConsoleToken = (String) ((Map<String, Object>) consoleLoginOk.getBody().get("data")).get("token");
+        HttpHeaders bobConsoleHeaders = new HttpHeaders();
+        bobConsoleHeaders.setBearerAuth(bobConsoleToken);
+        ResponseEntity<Map> unifiedCatalog = restTemplate.exchange("/portal-api/v1/catalog", HttpMethod.GET,
+                new HttpEntity<>(bobConsoleHeaders), Map.class);
+        assertThat(unifiedCatalog.getStatusCode()).isEqualTo(HttpStatus.OK);
 
-        // 2. Bob logs into Portal -> receives Portal-scoped token
+        // 2. Bob can also log into the legacy Portal scope -> receives Portal-scoped token
         ResponseEntity<Map> portalLoginOk = restTemplate.postForEntity("/portal-api/auth/login",
                 Map.of("username", bobName, "password", "bobpass123"), Map.class);
         assertThat(portalLoginOk.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -102,8 +108,22 @@ class SecurityAndGovernanceHardeningTest {
                 new HttpEntity<>(Map.of("approvedQps", 10, "approvedDailyQuota", 100), bobHeaders), Map.class);
         assertThat(crossScopeApprove.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
 
-        // 4. Create an app owned by admin (userId=1); Bob CANNOT issue credentials for admin's app (403)
+        // 4. Create an app owned by admin (userId=1); Bob CANNOT enumerate it or unrelated Physical Endpoints
         ConsumerApp adminApp = consumerAppService.createApp("adm_app_" + suffix, "Admin Owned App", "", 1L, "Core", 1L);
+        ResponseEntity<Map> consoleApps = restTemplate.exchange("/console-api/v1/consumer-apps", HttpMethod.GET,
+                new HttpEntity<>(bobConsoleHeaders), Map.class);
+        assertThat(consoleApps.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat((List<?>) consoleApps.getBody().get("data")).isEmpty();
+        ResponseEntity<Map> consoleEndpoints = restTemplate.exchange("/console-api/v1/physical-endpoints", HttpMethod.GET,
+                new HttpEntity<>(bobConsoleHeaders), Map.class);
+        assertThat(consoleEndpoints.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat((List<?>) consoleEndpoints.getBody().get("data")).isEmpty();
+        ResponseEntity<Map> crossWorkspaceApps = restTemplate.exchange(
+                "/console-api/v1/consumer-apps?workspaceId=1", HttpMethod.GET,
+                new HttpEntity<>(bobConsoleHeaders), Map.class);
+        assertThat(crossWorkspaceApps.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+
+        // Bob also CANNOT issue credentials for admin's app (403)
         ResponseEntity<Map> hijackCred = restTemplate.exchange(
                 "/portal-api/v1/apps/" + adminApp.getId() + "/credentials", HttpMethod.POST,
                 new HttpEntity<>(bobHeaders), Map.class);
@@ -231,6 +251,10 @@ class SecurityAndGovernanceHardeningTest {
                 "/console-api/v1/observability/access-logs?requestId=req_wsb_" + suffix,
                 HttpMethod.GET, new HttpEntity<>(wsAHeaders), Map.class);
         assertThat(logsResp.getBody().get("data").toString()).doesNotContain("req_wsb_" + suffix);
+
+        ResponseEntity<Map> scopedApps = restTemplate.exchange("/console-api/v1/consumer-apps?workspaceId=1",
+                HttpMethod.GET, new HttpEntity<>(wsAHeaders), Map.class);
+        assertThat(scopedApps.getBody().get("data").toString()).doesNotContain(appB.getAppCode());
     }
 
     @Test
@@ -396,5 +420,104 @@ class SecurityAndGovernanceHardeningTest {
             adminBefore.setStatus(originalStatus);
             userMapper.updateById(adminBefore);
         }
+    }
+
+    @Test
+    void saturatedSingleConnectionPoolTimeoutReturnsPromptlyViaIndependentControlConnection() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS slow_cancel_probe (id INT PRIMARY KEY)");
+        Integer existingCount = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM slow_cancel_probe", Integer.class);
+        if (existingCount == null || existingCount < 350) {
+            jdbcTemplate.execute("TRUNCATE TABLE slow_cancel_probe");
+            for (int i = 1; i <= 350; i++) {
+                jdbcTemplate.update("INSERT INTO slow_cancel_probe (id) VALUES (?)", i);
+            }
+        }
+
+        // Single-connection HikariCP pool with long 5000ms connectionTimeout — saturated by the single slow query!
+        DatasourceEntity ds = datasourceService.create(
+                1L, "sat_pool_ds_" + suffix, "Saturated Pool DS", "MYSQL",
+                EndpointConfig.builder().host("127.0.0.1").port(13306).database("data_api_platform").build(),
+                "root", "root", List.of("slow_cancel_probe"), new BudgetConfig(1, 5000, 10000), 1L);
+        DataSource singleConnPool = poolManager.getOrCreateMySqlPool(ds, 1);
+
+        Long peId = 78_700L + Math.abs(suffix.hashCode() % 1000);
+        concurrencyLeaseManager.seedFreshEndpointEpochIfAbsent(peId);
+        concurrencyLeaseManager.clearSharedDrainIfDrained(peId);
+
+        MySqlExecutionTracker tracker = new MySqlExecutionTracker(
+                "sat-" + suffix, () -> poolManager.openMySqlControlConnection(ds));
+        GuardrailConfig guardrails = new GuardrailConfig();
+        guardrails.setQueryTimeoutMs(8000);
+
+        long startMs = System.currentTimeMillis();
+        assertThatThrownBy(() -> concurrencyLeaseManager.executeBounded(
+                peId, 1, ds.getId(), 1, 300L, 8000L,
+                () -> mySqlQueryExecutor.executeTemplate(
+                        singleConnPool,
+                        "SELECT COUNT(*) AS cnt FROM slow_cancel_probe a JOIN slow_cancel_probe b JOIN slow_cancel_probe c WHERE LENGTH(SHA2(CONCAT(a.id, '-', b.id, '-', c.id), 256)) > 0",
+                        Map.of(),
+                        Set.of("slow_cancel_probe"),
+                        guardrails,
+                        8000,
+                        tracker),
+                tracker::cancelOnOrigin,
+                tracker::confirmOriginTerminated))
+                .isInstanceOf(BusinessException.class)
+                .extracting(e -> ((BusinessException) e).getErrorCode())
+                .isEqualTo(ErrorCode.QUERY_TIMEOUT);
+        long elapsedMs = System.currentTimeMillis() - startMs;
+
+        // Caller MUST receive 504 promptly (~300ms), NOT block 5000ms waiting on the saturated business pool!
+        assertThat(elapsedMs).isLessThan(1500L);
+
+        // Worker finally kills & confirms via independent control connection and cleanly releases the slot
+        long deadline = System.currentTimeMillis() + 4000;
+        while (concurrencyLeaseManager.getActiveWorkerCount(peId) > 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        assertThat(concurrencyLeaseManager.getActiveWorkerCount(peId)).isEqualTo(0);
+        assertThat(concurrencyLeaseManager.getCurrentRedisLeaseCount(peId)).isEqualTo(0L);
+
+        try (Connection ctrlConn = poolManager.openMySqlControlConnection(ds);
+             PreparedStatement ps = ctrlConn.prepareStatement(
+                     "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE ? AND INFO NOT LIKE '%PROCESSLIST%'")) {
+            ps.setString(1, "%" + tracker.getQueryTag() + "%");
+            try (ResultSet rs = ps.executeQuery()) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getInt(1)).isEqualTo(0);
+            }
+        }
+    }
+
+    @Test
+    void deletedApiCategoryCanBeRecreatedManuallyAndViaApiSave() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String catName = "恢复分类_" + suffix;
+
+        ApiCategory created = dataApiService.createCategory(catName, "初始描述", 10, 1L);
+        assertThat(created.getId()).isNotNull();
+
+        dataApiService.deleteCategory(created.getId());
+        assertThat(dataApiService.listCategories().stream().map(ApiCategory::getName)).doesNotContain(catName);
+
+        // 1) Manual recreate with exact same name MUST restore soft-deleted row without UNIQUE index violation!
+        ApiCategory restored = dataApiService.createCategory(catName, "重建描述", 25, 1L);
+        assertThat(restored.getId()).isEqualTo(created.getId());
+        assertThat(restored.getDescription()).isEqualTo("重建描述");
+        assertThat(restored.getSortOrder()).isEqualTo(25);
+        assertThat(dataApiService.listCategories().stream().map(ApiCategory::getName)).contains(catName);
+
+        // 2) Delete again, then save a DataApi using the same category -> auto-create MUST also restore cleanly!
+        dataApiService.deleteCategory(restored.getId());
+        assertThat(dataApiService.listCategories().stream().map(ApiCategory::getName)).doesNotContain(catName);
+
+        DataApi api = dataApiService.createApi(1L, "cat_api_" + suffix, "分类重建测试API",
+                "testing category restore on api save", catName, "GET", "/cat-restore-" + suffix, "OPEN", 1L);
+        assertThat(api.getCategory()).isEqualTo(catName);
+        assertThat(dataApiService.listCategories().stream().map(ApiCategory::getName)).contains(catName);
+
+        // Clean up test category
+        dataApiService.deleteCategory(restored.getId());
     }
 }

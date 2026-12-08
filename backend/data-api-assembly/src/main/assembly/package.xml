@@ -74,11 +74,5 @@
             <outputDirectory>ui/console</outputDirectory>
             <fileMode>0644</fileMode>
         </fileSet>
-        <!-- Built Vue 3 Ant Design Developer Portal UI -->
-        <fileSet>
-            <directory>${project.basedir}/../../frontend/apps/portal/dist</directory>
-            <outputDirectory>ui/portal</outputDirectory>
-            <fileMode>0644</fileMode>
-        </fileSet>
     </fileSets>
 </assembly>

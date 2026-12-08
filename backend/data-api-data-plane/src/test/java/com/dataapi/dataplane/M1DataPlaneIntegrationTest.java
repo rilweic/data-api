@@ -230,6 +230,8 @@ class M1DataPlaneIntegrationTest {
         ResponseEntity<ApiResponse> r2 = restTemplate.exchange(urlV1, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
         assertThat(r2.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(r2.getHeaders().getFirst("X-DataApi-Cache")).isEqualTo("HIT-L1");
+        assertThat(r2.getBody().getRequestId()).isEqualTo(r2.getHeaders().getFirst("X-Request-Id"));
+        assertThat(r2.getBody().getRequestId()).isNotEqualTo(r1.getBody().getRequestId());
 
         // 3. Call v2 with the SAME JWT -> MUST fail 403 SUBSCRIPTION_VERSION_NOT_GRANTED (v1 never auto-grants v2!)
         String urlV2 = "/api/default/v2/dp-orders-" + suffix + "?status=PAID";

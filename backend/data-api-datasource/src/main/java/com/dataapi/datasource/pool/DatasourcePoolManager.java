@@ -17,6 +17,9 @@ import org.elasticsearch.client.RestClientBuilder;
 
 import java.io.Closeable;
 import java.net.URI;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -87,6 +90,22 @@ public class DatasourcePoolManager implements Closeable {
         }
     }
 
+    /**
+     * Opens a short-lived independent MySQL control connection (NOT drawn from the business query HikariCP pool)
+     * for KILL QUERY and information_schema.PROCESSLIST confirmation when the query pool is saturated.
+     */
+    public Connection openMySqlControlConnection(DatasourceEntity ds) throws SQLException {
+        EndpointConfig ep = parseJson(ds.getEndpointConfig(), EndpointConfig.class);
+        String password = ds.getSecretCiphertext() != null ? cryptoService.decrypt(ds.getSecretCiphertext()) : "";
+        int port = ep.getPort() != null ? ep.getPort() : 3306;
+        String baseParams = (ep.getJdbcParams() != null && !ep.getJdbcParams().isBlank())
+                ? ep.getJdbcParams()
+                : "useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true";
+        String controlUrl = String.format("jdbc:mysql://%s:%d/%s?%s&connectTimeout=1500&socketTimeout=1500",
+                ep.getHost(), port, ep.getDatabase(), baseParams);
+        return DriverManager.getConnection(controlUrl, ds.getUsername(), password);
+    }
+
     private HikariDataSource createMySqlPool(DatasourceEntity ds, int effectiveLocalPoolSize) {
         EndpointConfig ep = parseJson(ds.getEndpointConfig(), EndpointConfig.class);
         BudgetConfig budget = parseJson(ds.getBudgetConfig(), BudgetConfig.class);
@@ -106,7 +125,8 @@ public class DatasourcePoolManager implements Closeable {
         config.setDriverClassName("com.mysql.cj.jdbc.Driver");
         config.setReadOnly(true);
         config.setMaximumPoolSize(Math.max(1, effectiveLocalPoolSize));
-        config.setMinimumIdle(Math.min(2, Math.max(1, effectiveLocalPoolSize)));
+        config.setMinimumIdle(0);
+        config.setIdleTimeout(30_000L);
         config.setConnectionTimeout(budget.getConnectTimeoutMs() != null ? budget.getConnectTimeoutMs() : 5000L);
         config.setConnectionTestQuery("SELECT 1");
         return new HikariDataSource(config);

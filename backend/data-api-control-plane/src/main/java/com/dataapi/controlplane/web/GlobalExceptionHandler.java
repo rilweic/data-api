@@ -32,6 +32,7 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleUnexpected(Exception ex) {
         log.error("Unhandled control plane error", ex);
         return ResponseEntity.status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
-                .body(ApiResponse.fail(UUID.randomUUID().toString(), ErrorCode.INTERNAL_ERROR, ex.getMessage()));
+                .body(ApiResponse.fail(UUID.randomUUID().toString(), ErrorCode.INTERNAL_ERROR,
+                        ErrorCode.INTERNAL_ERROR.getDefaultMessage()));
     }
 }

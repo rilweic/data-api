@@ -4,6 +4,7 @@ import com.dataapi.common.model.ApiResponse;
 import com.dataapi.controlplane.security.AuthorizationService;
 import com.dataapi.controlplane.service.DataApiService;
 import com.dataapi.controlplane.service.DataApiService.DryRunResponse;
+import com.dataapi.domain.entity.ApiCategory;
 import com.dataapi.domain.entity.ApiVersion;
 import com.dataapi.domain.entity.DataApi;
 import com.dataapi.domain.entity.SysUser;
@@ -29,9 +30,26 @@ public class ConsoleDataApiController {
         private String code;
         private String name;
         private String description;
+        private String category;
         private String httpMethod;
         private String apiPath;
         private String accessLevel;
+    }
+
+    @Data
+    public static class UpdateApiReq {
+        private String name;
+        private String description;
+        private String category;
+        private String httpMethod;
+        private String apiPath;
+    }
+
+    @Data
+    public static class CreateCategoryReq {
+        private String name;
+        private String description;
+        private Integer sortOrder;
     }
 
     @Data
@@ -43,23 +61,52 @@ public class ConsoleDataApiController {
         private String wizardConfig;
         private String queryTemplate;
         private String paramSchema;
+        private String responseSchema;
         private String guardrailConfig;
         private String cacheConfig;
         private String maskingRules;
     }
 
+    @GetMapping("/api-categories")
+    public ApiResponse<List<ApiCategory>> listCategories() {
+        authz.requireConsoleUser();
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.listCategories());
+    }
+
+    @PostMapping("/api-categories")
+    public ApiResponse<ApiCategory> createCategory(@RequestBody CreateCategoryReq req) {
+        SysUser user = authz.requireAnyWorkspaceRole(AuthorizationService.DEV_OR_ADMIN);
+        return ApiResponse.ok(UUID.randomUUID().toString(),
+                dataApiService.createCategory(req.getName(), req.getDescription(), req.getSortOrder(), user.getId()));
+    }
+
+    @DeleteMapping("/api-categories/{categoryId}")
+    public ApiResponse<Void> deleteCategory(@PathVariable Long categoryId) {
+        authz.requireSuperAdminConsole();
+        dataApiService.deleteCategory(categoryId);
+        return ApiResponse.ok(UUID.randomUUID().toString(), null);
+    }
+
     @GetMapping("/workspaces/{workspaceId}/apis")
-    public ApiResponse<List<DataApi>> listApis(@PathVariable Long workspaceId) {
+    public ApiResponse<List<DataApi>> listApis(@PathVariable Long workspaceId,
+                                               @RequestParam(required = false) String category) {
         authz.requireWorkspaceRole(workspaceId, AuthorizationService.ANY_MEMBER);
-        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.listApis(workspaceId));
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.listApis(workspaceId, category));
     }
 
     @PostMapping("/apis")
     public ApiResponse<DataApi> createApi(@RequestBody CreateApiReq req) {
         SysUser user = authz.requireWorkspaceRole(req.getWorkspaceId(), AuthorizationService.DEV_OR_ADMIN);
         return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.createApi(
-                req.getWorkspaceId(), req.getCode(), req.getName(), req.getDescription(),
+                req.getWorkspaceId(), req.getCode(), req.getName(), req.getDescription(), req.getCategory(),
                 req.getHttpMethod(), req.getApiPath(), req.getAccessLevel(), user.getId()));
+    }
+
+    @PutMapping("/apis/{apiId}")
+    public ApiResponse<DataApi> updateApi(@PathVariable Long apiId, @RequestBody UpdateApiReq req) {
+        SysUser user = authz.requireApiRole(apiId, AuthorizationService.DEV_OR_ADMIN);
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.updateApiMetadata(
+                apiId, req.getName(), req.getDescription(), req.getCategory(), req.getHttpMethod(), req.getApiPath(), user.getId()));
     }
 
     @GetMapping("/apis/{apiId}/versions")
@@ -76,14 +123,40 @@ public class ConsoleDataApiController {
         return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.createDraftVersion(
                 apiId, req.getDatasourceId(), req.getVersionTag(), req.getQueryMode(),
                 req.getDatasetName(), req.getWizardConfig(), req.getQueryTemplate(),
-                req.getParamSchema(), req.getGuardrailConfig(), req.getCacheConfig(),
+                req.getParamSchema(), req.getResponseSchema(), req.getGuardrailConfig(), req.getCacheConfig(),
                 req.getMaskingRules(), user.getId()));
+    }
+
+    @PutMapping("/api-versions/{versionId}")
+    public ApiResponse<ApiVersion> updateDraftVersion(@PathVariable Long versionId,
+                                                      @RequestBody CreateVersionReq req) {
+        authz.requireApiVersionRole(versionId, AuthorizationService.DEV_OR_ADMIN);
+        authz.requireDatasourceRole(req.getDatasourceId(), AuthorizationService.DEV_OR_ADMIN);
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.updateDraftVersion(
+                versionId, req.getDatasourceId(), req.getVersionTag(), req.getQueryMode(),
+                req.getDatasetName(), req.getWizardConfig(), req.getQueryTemplate(),
+                req.getParamSchema(), req.getResponseSchema(), req.getGuardrailConfig(), req.getCacheConfig(),
+                req.getMaskingRules()));
     }
 
     @PostMapping("/api-versions/{versionId}/publish")
     public ApiResponse<ApiVersion> publishVersion(@PathVariable Long versionId) {
         SysUser user = authz.requireApiVersionRole(versionId, AuthorizationService.DEV_OR_ADMIN);
         return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.publishVersion(versionId, user.getId()));
+    }
+
+    @PostMapping("/api-versions/{versionId}/status/{targetStatus}")
+    public ApiResponse<ApiVersion> changeVersionStatus(@PathVariable Long versionId,
+                                                       @PathVariable String targetStatus) {
+        authz.requireApiVersionRole(versionId, AuthorizationService.DEV_OR_ADMIN);
+        return ApiResponse.ok(UUID.randomUUID().toString(),
+                dataApiService.changeVersionStatus(versionId, targetStatus));
+    }
+
+    @PostMapping("/api-versions/{versionId}/clear-cache")
+    public ApiResponse<ApiVersion> clearVersionCache(@PathVariable Long versionId) {
+        authz.requireApiVersionRole(versionId, AuthorizationService.DEV_OR_ADMIN);
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.clearVersionCache(versionId));
     }
 
     @PostMapping("/api-versions/{versionId}/dry-run")

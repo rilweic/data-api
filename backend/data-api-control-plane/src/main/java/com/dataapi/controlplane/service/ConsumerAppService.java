@@ -7,8 +7,12 @@ import com.dataapi.common.error.ErrorCode;
 import com.dataapi.controlplane.sync.TransactionalSyncPublisher;
 import com.dataapi.domain.entity.AppCredential;
 import com.dataapi.domain.entity.ConsumerApp;
+import com.dataapi.domain.entity.DataApi;
+import com.dataapi.domain.entity.Subscription;
 import com.dataapi.domain.mapper.AppCredentialMapper;
 import com.dataapi.domain.mapper.ConsumerAppMapper;
+import com.dataapi.domain.mapper.DataApiMapper;
+import com.dataapi.domain.mapper.SubscriptionMapper;
 import lombok.Builder;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
@@ -19,6 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.security.SecureRandom;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Manages M2M Consumer Apps and App Credentials with zero-downtime key rotation (max 2 active credentials)
@@ -30,6 +35,8 @@ public class ConsumerAppService {
 
     private final ConsumerAppMapper consumerAppMapper;
     private final AppCredentialMapper credentialMapper;
+    private final DataApiMapper dataApiMapper;
+    private final SubscriptionMapper subscriptionMapper;
     private final AesGcmCryptoService cryptoService;
     private final TransactionalSyncPublisher syncPublisher;
     private final SecureRandom secureRandom = new SecureRandom();
@@ -50,6 +57,22 @@ public class ConsumerAppService {
 
     public List<ConsumerApp> listApps() {
         return consumerAppMapper.selectList(new LambdaQueryWrapper<ConsumerApp>().orderByDesc(ConsumerApp::getId));
+    }
+
+    public List<ConsumerApp> listAppsForWorkspaces(Set<Long> allowedWorkspaceIds) {
+        if (allowedWorkspaceIds == null) return listApps();
+        if (allowedWorkspaceIds.isEmpty()) return List.of();
+        List<Long> apiIds = dataApiMapper.selectList(new LambdaQueryWrapper<DataApi>()
+                        .in(DataApi::getWorkspaceId, allowedWorkspaceIds))
+                .stream().map(DataApi::getId).toList();
+        if (apiIds.isEmpty()) return List.of();
+        List<Long> appIds = subscriptionMapper.selectList(new LambdaQueryWrapper<Subscription>()
+                        .in(Subscription::getApiId, apiIds))
+                .stream().map(Subscription::getAppId).distinct().toList();
+        if (appIds.isEmpty()) return List.of();
+        return consumerAppMapper.selectList(new LambdaQueryWrapper<ConsumerApp>()
+                .in(ConsumerApp::getId, appIds)
+                .orderByDesc(ConsumerApp::getId));
     }
 
     public List<ConsumerApp> listAppsByOwner(Long ownerUserId) {

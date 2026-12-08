@@ -1,5 +1,4 @@
-import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import { installElementPlus } from '@data-api/shared/element-plus'
 import 'element-plus/dist/index.css'
 import '@data-api/shared/styles/ant-theme.css'
 import { createPinia } from 'pinia'
@@ -8,4 +7,6 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import router from './router'
 
-createApp(App).use(createPinia()).use(router).use(ElementPlus, { locale: zhCn }).mount('#app')
+const app = createApp(App).use(createPinia()).use(router)
+installElementPlus(app)
+app.mount('#app')

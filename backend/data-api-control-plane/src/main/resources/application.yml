@@ -42,6 +42,7 @@ sa-token:
   token-style: uuid
 
 data-api:
+  gateway-public-base-url: ${DATA_API_GATEWAY_PUBLIC_BASE_URL:http://127.0.0.1:8081}
   security:
     # REQUIRED: 32-byte Base64 AES-256-GCM master key (no built-in production default!)
     aes-master-key-base64: ${DATA_API_AES_MASTER_KEY}

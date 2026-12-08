@@ -40,23 +40,27 @@ public class RuntimeMetricsRecorder {
                 "workspace", ws,
                 "outcome", outcome).record(totalLatencyMs, TimeUnit.MILLISECONDS);
 
-        // Best-effort Redis minute bucket for Console dashboard (never blocks or fails request)
         try {
-            String key = "metrics:min:" + LocalDateTime.now(ZONE).format(MIN_FMT);
-            redisTemplate.opsForHash().increment(key, "total", 1L);
-            redisTemplate.opsForHash().increment(key, "latency_sum_ms", Math.max(0L, totalLatencyMs));
-            if (httpStatus >= 200 && httpStatus < 300) {
-                redisTemplate.opsForHash().increment(key, "success", 1L);
-            } else if (httpStatus == 429) {
-                redisTemplate.opsForHash().increment(key, "rate_limited", 1L);
-            } else if (httpStatus == 503 || httpStatus == 504) {
-                redisTemplate.opsForHash().increment(key, "circuit_or_timeout", 1L);
-            } else {
-                redisTemplate.opsForHash().increment(key, "error", 1L);
-            }
-            redisTemplate.expire(key, Duration.ofHours(24));
+            String minute = LocalDateTime.now(ZONE).format(MIN_FMT);
+            incrementMinuteBucket("metrics:min:" + minute, httpStatus, totalLatencyMs);
+            incrementMinuteBucket("metrics:min:" + ws + ":" + minute, httpStatus, totalLatencyMs);
         } catch (Exception e) {
             log.debug("Redis minute metrics update skipped: {}", e.getMessage());
         }
+    }
+
+    private void incrementMinuteBucket(String key, int httpStatus, long totalLatencyMs) {
+        redisTemplate.opsForHash().increment(key, "total", 1L);
+        redisTemplate.opsForHash().increment(key, "latency_sum_ms", Math.max(0L, totalLatencyMs));
+        if (httpStatus >= 200 && httpStatus < 300) {
+            redisTemplate.opsForHash().increment(key, "success", 1L);
+        } else if (httpStatus == 429) {
+            redisTemplate.opsForHash().increment(key, "rate_limited", 1L);
+        } else if (httpStatus == 503 || httpStatus == 504) {
+            redisTemplate.opsForHash().increment(key, "circuit_or_timeout", 1L);
+        } else {
+            redisTemplate.opsForHash().increment(key, "error", 1L);
+        }
+        redisTemplate.expire(key, Duration.ofHours(24));
     }
 }

@@ -18,9 +18,8 @@ flowchart TB
         CallerApp["外部 Consumer App (M2M)"]
     end
 
-    subgraph Frontend["前端双站点 (pnpm Monorepo · Vue 3 + Element Plus)"]
-        Console["apps/console (研发管理台)"]
-        Portal["apps/portal (开发者自助门户)"]
+    subgraph Frontend["统一前端 (pnpm Monorepo · Vue 3 + Element Plus)"]
+        Console["apps/console (管理平台 + 开发者门户)"]
     end
 
     subgraph Backend["Java 17 + Spring Boot 3.4 后端集群"]
@@ -41,9 +40,8 @@ flowchart TB
     end
 
     AdminUser --> Console
-    PortalUser --> Portal
+    PortalUser --> Console
     Console --> CP
-    Portal --> CP
 
     CallerApp -->|"HTTPS /api/{workspace}/{version}/{path}"| DP1
     CallerApp -->|"HTTPS /api/{workspace}/{version}/{path}"| DP2
@@ -80,12 +78,12 @@ flowchart TB
 | ES 接入客户端 | **Elasticsearch Low-Level `RestClient`** | 直接执行原生 JSON DSL、读取 Mapping 与执行 `_tasks` 取消/确认，兼容 ES 7.10+ 与 8.x |
 | 分布式限流、配额与并发槽 | **Bucket4j (`bucket4j-redis`) + Redisson** | 原子 Redis+Lua 令牌桶、`{subId}` 同槽原子日+月预占/幂等退还、带 Watchdog 续期分布式并发租约 |
 | 熔断、隔离与超时 | **Resilience4j** (`circuitbreaker`, `bulkhead`, `timelimiter`) | 正交分工的两级熔断 + Java 17 线程池隔离与超时取消 |
-| 控制面/门户认证授权 | **Sa-Token** | 轻量 RBAC、Console/Portal 多账号会话隔离、预留 OIDC/LDAP SSO 扩展 |
+| 控制面/门户认证授权 | **Sa-Token** | 轻量 RBAC、统一 Console 会话访问门户接口、Workspace 角色与 Consumer App 归属校验、预留 OIDC/LDAP SSO 扩展 |
 | 本地快照、L1 缓存与防重放 | **Caffeine** | 数据面零网络开销快照、带 `cacheEpoch` 的短 TTL L1 响应缓存、按条目 `Expiry` 的本地 Nonce 去重 |
 | 数据脱敏与工具 | **Hutool (`DesensitizedUtil`) + Jackson** | 手机号/身份证/邮箱/银行卡/正则掩码脱敏 |
 | OpenAPI 文档生成 | **swagger-core (`io.swagger.core.v3`)** | 动态构造并导出标准 OpenAPI 3.0.3 JSON 契约 |
 | 可观测性 | **Micrometer + Prometheus** | QPS、P95/P99 延迟、限流/熔断/配额退还、同步租约与排空隔离状态指标 |
-| 前端技术栈 | **Vue 3 + TypeScript + Vite + Pinia + Element Plus + ECharts + Monaco Editor** | `pnpm` Workspace Monorepo 拆分 Console 与 Portal |
+| 前端技术栈 | **Vue 3 + TypeScript + Vite + Pinia + Element Plus + ECharts** | `pnpm` Workspace 共享基础设施，单站点按身份动态组合管理与门户菜单，Element Plus 与 ECharts 按需引入 |
 
 ---
 
@@ -112,10 +110,9 @@ data-api/
     ├── pnpm-workspace.yaml
     ├── package.json
     ├── packages/
-    │   └── shared/                    # 共享类型、Axios 拦截器、Monaco SQL/DSL 编辑器、OpenAPI 文档渲染器、在线调试组件
+    │   └── shared/                    # 共享类型、Axios 拦截器、Element Plus 按需注册与统一主题
     └── apps/
-        ├── console/                   # 内部研发与管理员工作台 (独立构建部署)
-        └── portal/                    # 调用方开发者自助门户 (独立构建部署)
+        └── console/                   # 统一研发管理与开发者自助门户（按身份显示菜单）
 ```
 
 ---
@@ -166,7 +163,7 @@ erDiagram
   - `budget_config` (`JSON`：`clusterMaxConcurrent` <= 物理天花板、`connectTimeoutMs`、`queryTimeoutMs`)
   - `policy_epoch` (`BIGINT`：每次收紧 `allowed_datasets` 时原子递增，驱动关联缓存即时失效)
   - `status` (`ENABLED` / `DISABLED`), `last_health_check_at`, `last_health_status`
-  - > **数据源数据范围冻结约束**：一旦某 `Datasource` 被任意处于 `PUBLISHED` 或 `DEPRECATED` 状态的 `API Version` 引用，**严禁原地修改 `physical_endpoint_id`、目标数据库名（`endpoint_config.database`）或扩大 `allowed_datasets` 白名单**！仅允许原地轮换凭证密码、调整连接池/超时参数，以及**收紧** `allowed_datasets`（收紧时递增 `policy_epoch` 并令 L1/L2/陈旧缓存全部立即失效）。如需切换物理实例、切换库或扩大授权范围，必须创建新的 `Datasource` 并发布新 `API Version` 重新审批订阅。
+  - > **数据源数据范围冻结约束**：一旦某 `Datasource` 被任意处于 `PUBLISHED`、`DEPRECATED` 或仍可恢复上线的 `OFFLINE` 状态的 `API Version` 引用，**严禁原地修改 `physical_endpoint_id`、目标数据库名（`endpoint_config.database`）或扩大 `allowed_datasets` 白名单**！仅允许原地轮换凭证密码、调整连接池/超时参数，以及**收紧** `allowed_datasets`（收紧时递增 `policy_epoch` 并令 L1/L2/陈旧缓存全部立即失效）。如需切换物理实例、切换库或扩大授权范围，必须创建新的 `Datasource` 并发布新 `API Version` 重新审批订阅。
 - **`dataset_metadata`**：
   - `id`, `datasource_id`, `dataset_name`, `dataset_type` (`TABLE` / `VIEW` / `INDEX` / `ALIAS`)
   - `schema_snapshot` (`JSON`), `schema_hash` (`VARCHAR(64)` SHA-256), `synced_at`
@@ -189,7 +186,7 @@ erDiagram
   - `cache_config` (`JSON`：`enabled`, `l1Enabled`, `l1TtlSeconds`, `l2TtlSeconds`, `staleTtlSeconds`, `cacheHitCountsQuota` 默认 `true`, `staleCacheCountsQuota` 默认 `false`)
   - `cache_epoch` (`BIGINT`：手动清缓存或版本状态/规则变更时递增)
   - `masking_rules` (`JSON`), `published_at`, `published_by`
-  - > **版本不可变约束**：进入 `PUBLISHED` / `DEPRECATED` 后，全部执行契约字段与 `datasource_id` 永久冻结。
+  - > **版本不可变约束**：进入 `PUBLISHED` / `DEPRECATED` / `OFFLINE` 后，全部执行契约字段与 `datasource_id` 永久冻结。
 
 #### 4) 调用方与版本级订阅（Consumer App, App Credential & Subscription）
 - **`consumer_app`**：`id`, `app_code` (UK), `name`, `description`, `owner_user_id`, `department`, `status` (`ACTIVE` / `SUSPENDED`)。
@@ -292,6 +289,8 @@ flowchart LR
        - 若任一节点仍有未排空/未确认终止的源端查询，或者 Redis 发生过重启丢态，则该 `Physical Endpoint` 自动进入 **排空隔离期（`503 ENDPOINT_DRAINING`）**，暂停所有新查源请求，直至满足以下任一可证明条件后解除：
          - **(a)** 所有在线数据面节点上报该物理实例的在途及未确认查询归零（或将存活工作线程的租约完整重新登记至新 Redis）；
          - **(b)** 经过该物理实例**可证明的源端硬执行上限**（MySQL 为 `max_query_execution_ms + grace`，ES 为所有挂起 `task_id` 确认消失或达到集群上限窗口）。
+  4. **Redis 主副切换拓扑 Fencing**：单机使用 `master_replid`，Cluster 使用排序后的主节点 ID 集合作为拓扑代次；准入前在同槽 Lua 中比较 `{pe:id}:topology`，变化时原子轮换 epoch 并设置排空标记，准入后再次复核拓扑，冷启动副本也能识别“旧 epoch 保留但槽位写入丢失”。拓扑信息不可用则拒绝新查源，因此 Redis ACL 必须允许 `INFO REPLICATION` / `CLUSTER NODES`。
+     > **一致性边界**：该机制用于识别已发生的拓扑切换并收敛排空；Redis 异步复制无法提供切换瞬间的绝对线性化并发硬保证，拓扑读取与 Lua 执行之间仍存在理论竞态。当前仅完成拓扑变化故障注入，未执行真实 Cluster 切换演练；若业务要求严格零突破，需使用同步复制/持久化仲裁或独立强一致性租约系统。
 
 ---
 
@@ -365,13 +364,14 @@ flowchart LR
 ### 6.2 控制面与自助门户核心接口分区（Control Plane）
 - **认证与账号**（`/console-api/auth/**`, `/portal-api/auth/**`）：`Sa-Token` 登录/登出、角色查询，预留 `SsoAuthenticator` SPI。
 - **管理台接口（`/console-api/v1/**`）**：`Physical Endpoints`、`Workspaces & Members`、`Datasources & Datasets`（发布引用后冻结物理库/库名与白名单扩张，支持收紧白名单并自动联动缓存失效）、`Data APIs & Versions`（冻结路由、版本绑定数据源、脱敏 Dry-Run、发布/废弃/下线、清缓存）、`Governance`、`Observability`。
+  - 管理端 `Consumer App` 列表仅包含调用方在授权 Workspace 内 Data API 上拥有 Subscription 的应用；`Physical Endpoint` 列表仅包含授权 Workspace 内 Datasource 实际引用的实例。SUPER_ADMIN 未指定 Workspace 时可看全量；无 Workspace 开发者只能得到空列表，指定未加入的 Workspace 返回 403。
 - **自助门户接口（`/portal-api/v1/**`）**：按版本展示的 API 市场、OpenAPI 3.0 导出与多语言示例、`Consumer App` 与多凭证轮换/吊销、版本级 `Subscription` 申请与配额监控。
 
 ---
 
-## 7. 前端双端架构（Vue 3 + TypeScript Monorepo）
+## 7. 统一前端架构（Vue 3 + TypeScript Monorepo）
 
-前端基于 `pnpm workspace` 拆分为 `packages/shared`（HTTP 客户端、Monaco SQL/DSL 编辑器、OpenAPI 文档与调试器、ECharts 图表）、`apps/console`（内部研发与管理员工作台）与 `apps/portal`（调用方开发者自助门户），两个站点独立构建部署。
+前端保留 `packages/shared`（HTTP 客户端、共享类型、组件按需注册与主题），管理与门户能力统一由 `apps/console` 构建部署。登录后通过 `/console-api/auth/me` 与 Workspace 列表确定身份：所有用户均可访问 API 开放市场、应用凭证和版本订阅；Workspace 成员可访问概览、Data API、数据源与日志；仅 `SUPER_ADMIN` / `WORKSPACE_ADMIN` 可进入流量治理与审批。Vue Router 在导航时执行同样的角色检查，页面组件按需加载，后端仍是权限判定的最终权威。
 
 ---
 
@@ -382,4 +382,4 @@ flowchart LR
 | **M1：工程底座与核心查询闭环** | Maven 多模块骨架 + Flyway 建表 + Docker Compose（MySQL 8 / Redis 7 / ES 8）+ `Physical Endpoint` & `Datasource`（发布后冻结库范围、收紧白名单触发 `policyEpoch` 缓存失效、AES 加密、表白名单、HikariCP / ES RestClient）+ `Data API` / `API Version`（冻结路由、版本绑定数据源、Orange + JSqlParser + ES DSL）+ 事务行锁 `metadata_sync_sequence`/`metadata_change_log` 热同步 + **一致性快照冷启动**与租约探针 | 1) MySQL/ES 发布 v1 API 成功查出脱敏数据，越权表/跨库前缀被 AST 拦截；<br>2) **已发布引用中的 Datasource 禁止原地切库或扩大白名单；收紧白名单后 L1/L2/陈旧缓存立即失效且缓存前拦截生效**；<br>3) **事务回滚、并发提交、人工丢弃 Pub/Sub 通知**场景下水位线绝不卡死且完整补齐；<br>4) **扩容冷启动期间同步吊销凭证，新节点置 Ready 接流时旧凭证已失效**；<br>5) MetaDB 失联超 60s，节点 Readiness 翻红并 `503` 拒单 |
 | **M2：版本级鉴权、同槽配额与正交熔断** | `Consumer App` + `App Credential`（HMAC 600s Nonce + 含 `credId` 的 Bearer JWT）+ 版本级 `Subscription` 审批 + 五层 `Bucket4j` QPS 限流 + **`{subId}` 同槽 Redis Cluster 兼容单 Lua 日+月预占/幂等退还** + 正交两级 `Resilience4j` 熔断 + **Watchdog 续期/源端终止确认/Redis 恢复排空隔离**并发租约 + L1/L2 响应缓存 | 1) 切库或发 v2 新字段，v1 订阅不自动覆盖 v2；<br>2) **吊销凭证前签发的 JWT 在吊销 SLA 内失效**；<br>3) 时钟超前 `+299s` 的 HMAC 请求在近 600s 内重放均被拦截；<br>4) **报表 API 持续慢（超慢调用阈值）但成功返回，同库点查 API 始终正常，Datasource 熔断器保持 CLOSED**；<br>5) **Redis Cluster 模式下日+月预占与退还单 Lua 无 CROSSSLOT 报错**，429/504/静态降级不扣配额且退还幂等；<br>6) **构造慢查询活过初始租约 TTL（Watchdog 续期不提前释放），模拟 Redis 宕机与重启恢复：故障期拒绝新查源（L1 缓存与静态兜底可服务），恢复后排空隔离至旧查询确认结束或达源端执行上限，全过程物理并发严格 <= 40** |
 | **M3：可观测性、Schema 巡检与 OpenAPI** | Micrometer + Prometheus + Redis 分钟级指标 + 异步批量 MySQL 分区 `Access Log` + Schema Drift 巡检 + OpenAPI 3.0 导出与受控脱敏 Dry-Run | 1) 大盘实时呈现指标，按 `requestId` 检索分区审计日志；<br>2) 表删列自动触发 API Drift 告警且不改线上版本；<br>3) Dry-Run 零明文泄漏且受物理库 Dry-Run 子并发天花板约束 |
-| **M4：Vue 3 双端前端与集成联调** | `pnpm` Monorepo（`packages/shared` + `apps/console` + `apps/portal`）完整落地 + 端到端集成测试与故障回归 | 研发在 Console 完成全流程配置治理；业务方在 Portal 自助申请版本订阅、换钥、查文档并成功调用 |
+| **M4：统一前端与集成联调** | `pnpm` Monorepo（`packages/shared` + 单一 `apps/console`）按身份组合管理与门户菜单 + 端到端集成测试与故障回归 | 研发在同一站点完成全流程配置治理；业务方使用同一次登录自助申请版本订阅、换钥、查文档并成功调用 |

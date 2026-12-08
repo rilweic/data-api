@@ -2,6 +2,7 @@ package com.dataapi.controlplane.config;
 
 import com.dataapi.common.crypto.AesGcmCryptoService;
 import com.dataapi.common.masking.MaskingService;
+import com.dataapi.common.validation.ParamSchemaValidator;
 import com.dataapi.datasource.executor.ElasticsearchQueryExecutor;
 import com.dataapi.datasource.executor.MySqlQueryExecutor;
 import com.dataapi.datasource.metadata.MetadataCollector;
@@ -26,6 +27,11 @@ public class ControlPlaneConfig {
     @Bean
     public MaskingService maskingService() {
         return new MaskingService();
+    }
+
+    @Bean
+    public ParamSchemaValidator paramSchemaValidator(ObjectMapper objectMapper) {
+        return new ParamSchemaValidator(objectMapper);
     }
 
     @Bean

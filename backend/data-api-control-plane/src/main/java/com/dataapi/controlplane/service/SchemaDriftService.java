@@ -75,6 +75,13 @@ public class SchemaDriftService {
                 .stream().collect(Collectors.toMap(DatasetMetadata::getDatasetName, d -> d, (a, b) -> b));
 
         Map<String, Map<String, Object>> driftDetailsByDataset = new LinkedHashMap<>();
+        Set<String> discoveredNames = discovered.stream().map(DiscoveredDataset::getDatasetName)
+                .collect(Collectors.toSet());
+        for (String knownDataset : existingByName.keySet()) {
+            if (allowed.contains(knownDataset) && !discoveredNames.contains(knownDataset)) {
+                driftDetailsByDataset.put(knownDataset, Map.of("datasetRemoved", true));
+            }
+        }
         LocalDateTime now = LocalDateTime.now();
 
         for (DiscoveredDataset item : discovered) {
@@ -104,10 +111,10 @@ public class SchemaDriftService {
         }
 
         List<Long> affectedApis = new ArrayList<>();
+        List<ApiVersion> activeVersions = apiVersionMapper.selectList(new LambdaQueryWrapper<ApiVersion>()
+                .eq(ApiVersion::getDatasourceId, datasourceId)
+                .in(ApiVersion::getStatus, List.of("PUBLISHED", "DEPRECATED")));
         if (!driftDetailsByDataset.isEmpty()) {
-            List<ApiVersion> activeVersions = apiVersionMapper.selectList(new LambdaQueryWrapper<ApiVersion>()
-                    .eq(ApiVersion::getDatasourceId, datasourceId)
-                    .in(ApiVersion::getStatus, List.of("PUBLISHED", "DEPRECATED")));
             for (ApiVersion ver : activeVersions) {
                 List<String> refs = fromJsonList(ver.getReferencedDatasets());
                 Map<String, Object> apiDrifts = new LinkedHashMap<>();
@@ -125,6 +132,21 @@ public class SchemaDriftService {
                         affectedApis.add(api.getId());
                     }
                 }
+            }
+        }
+
+        for (ApiVersion ver : activeVersions) {
+            if (affectedApis.contains(ver.getApiId())) continue;
+            DataApi api = dataApiMapper.selectById(ver.getApiId());
+            if (api == null || !"DRIFT_DETECTED".equals(api.getDriftStatus())) continue;
+            long otherDatasourceVersions = apiVersionMapper.selectCount(new LambdaQueryWrapper<ApiVersion>()
+                    .eq(ApiVersion::getApiId, api.getId())
+                    .ne(ApiVersion::getDatasourceId, datasourceId)
+                    .in(ApiVersion::getStatus, List.of("PUBLISHED", "DEPRECATED")));
+            if (otherDatasourceVersions == 0) {
+                api.setDriftStatus("NORMAL");
+                api.setDriftDetail("{}");
+                dataApiMapper.updateById(api);
             }
         }
 

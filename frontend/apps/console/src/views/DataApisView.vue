@@ -1,23 +1,36 @@
 <script setup lang="ts">
-import type { ApiVersionItem, DataApiItem, DatasourceItem, DryRunResult } from '@data-api/shared'
+import type { ApiCategoryItem, ApiVersionItem, DataApiItem, DatasourceItem, DryRunResult } from '@data-api/shared'
 import { ArrowLeft, CaretRight, Plus, Promotion, Search } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { consoleApi } from '@/api'
+import { useSessionStore } from '@/stores/session'
 
 interface ParamDef {
   name: string
-  type: 'STRING' | 'INTEGER' | 'NUMBER' | 'BOOLEAN'
+  type: 'STRING' | 'INTEGER' | 'NUMBER' | 'BOOLEAN' | 'ARRAY'
   required: boolean
   defaultValue: string
+  pattern?: string
 }
 
 interface MaskingDef {
   field: string
-  strategy: 'MOBILE_PHONE' | 'ID_CARD' | 'EMAIL' | 'BANK_CARD' | 'FULL_MASK'
+  strategy: 'MOBILE_PHONE' | 'ID_CARD' | 'EMAIL' | 'BANK_CARD' | 'CHINESE_NAME' | 'FIXED_PHONE' | 'ADDRESS' | 'REGEX' | 'FULL_MASK'
+  regexPattern?: string
+  regexReplacement?: string
 }
 
+const session = useSessionStore()
+const route = useRoute()
+const router = useRouter()
 const apis = ref<DataApiItem[]>([])
+const categories = ref<ApiCategoryItem[]>([])
+const selectedCategory = ref('')
+const showCategoryManager = ref(false)
+const newCategoryForm = reactive({ name: '', description: '' })
+const savingCategory = ref(false)
 const datasources = ref<DatasourceItem[]>([])
 const versions = ref<ApiVersionItem[]>([])
 const selectedApi = ref<DataApiItem | null>(null)
@@ -28,6 +41,8 @@ const creatingApi = ref(false)
 const savingVersion = ref(false)
 const publishing = ref(false)
 const runningDryRun = ref(false)
+const dirty = ref(false)
+const restoring = ref(false)
 
 const dryRunParamsText = ref('{\n  "status": "PAID"\n}')
 const dryRunViewMode = ref<'table' | 'json'>('table')
@@ -38,6 +53,7 @@ const apiForm = reactive({
   code: '',
   name: '',
   description: '',
+  category: '订单交易',
   httpMethod: 'GET' as 'GET' | 'POST',
   apiPath: '/orders/search',
   accessLevel: 'RESTRICTED' as 'OPEN' | 'RESTRICTED',
@@ -50,20 +66,56 @@ const verForm = reactive({
   datasetName: 'demo_orders',
   queryTemplate:
     'SELECT id, order_no, customer_mobile, amount, status FROM demo_orders WHERE 1=1 <if test="status != null">AND status = #{status}</if> ORDER BY id ASC',
-  params: [{ name: 'status', type: 'STRING', required: false, defaultValue: 'PAID' }] as ParamDef[],
+  selectFields: '*',
+  sortableFields: 'id',
+  defaultSortField: 'id',
+  defaultSortDirection: 'DESC',
+  params: [{ name: 'status', type: 'STRING', required: false, defaultValue: 'PAID', pattern: '' }] as ParamDef[],
+  responseSchemaText: '{"type":"object","properties":{}}',
   maskingRules: [{ field: 'customer_mobile', strategy: 'MOBILE_PHONE' }] as MaskingDef[],
   enableCache: true,
+  l1TtlSeconds: 30,
+  l2TtlSeconds: 60,
+  staleTtlSeconds: 300,
+  cacheHitCountsQuota: true,
+  staleCacheCountsQuota: false,
+  maxPageSize: 1000,
+  maxOffset: 10000,
+  queryTimeoutMs: 10000,
+  enableCursor: false,
+})
+
+const categoryOptions = computed(() => {
+  const names = new Set<string>(categories.value.map((c) => c.name))
+  for (const a of apis.value) {
+    if (a.category) names.add(a.category)
+  }
+  names.add('未分类')
+  return Array.from(names)
+})
+
+const categoryCounts = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const a of apis.value) {
+    const cat = a.category || '未分类'
+    counts[cat] = (counts[cat] || 0) + 1
+  }
+  return counts
 })
 
 const filteredApis = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return apis.value
-  return apis.value.filter(
-    (a) =>
+  return apis.value.filter((a) => {
+    const apiCat = a.category || '未分类'
+    if (selectedCategory.value && apiCat !== selectedCategory.value) return false
+    if (!kw) return true
+    return (
       a.name.toLowerCase().includes(kw) ||
       a.code.toLowerCase().includes(kw) ||
-      a.apiPath.toLowerCase().includes(kw),
-  )
+      a.apiPath.toLowerCase().includes(kw) ||
+      apiCat.toLowerCase().includes(kw)
+    )
+  })
 })
 
 const currentVersion = computed(() =>
@@ -73,6 +125,10 @@ const currentVersion = computed(() =>
 )
 
 const isNewVersionMode = computed(() => selectedVersionId.value === 'new')
+const versionEditable = computed(() => isNewVersionMode.value || currentVersion.value?.status === 'DRAFT')
+const statusLabels: Record<string, string> = {
+  DRAFT: '草稿', PUBLISHED: '已发布', DEPRECATED: '已废弃', OFFLINE: '已下线',
+}
 
 const dryRunColumns = computed(() => {
   if (!dryRunResult.value?.rows?.length) return []
@@ -89,18 +145,73 @@ function parseJsonSafe<T>(raw: string | undefined, fallback: T): T {
 }
 
 async function loadApis() {
-  const [apiRes, dsRes] = await Promise.all([
-    consoleApi.get('/v1/workspaces/1/apis'),
-    consoleApi.get('/v1/workspaces/1/datasources'),
+  if (!session.currentWorkspaceId) {
+    apis.value = []
+    datasources.value = []
+    return
+  }
+  apiForm.workspaceId = session.currentWorkspaceId
+  const [apiRes, dsRes, catRes] = await Promise.all([
+    consoleApi.get(`/v1/workspaces/${session.currentWorkspaceId}/apis`),
+    consoleApi.get(`/v1/workspaces/${session.currentWorkspaceId}/datasources`),
+    consoleApi.get('/v1/api-categories'),
   ])
   apis.value = apiRes.data.data || []
   datasources.value = dsRes.data.data || []
+  categories.value = catRes.data.data || []
+  if (categories.value.length > 0 && !apiForm.category) {
+    apiForm.category = categories.value[0].name
+  }
   if (!verForm.datasourceId && datasources.value.length > 0) {
     verForm.datasourceId = datasources.value[0].id
   }
 }
 
+async function addCategory() {
+  if (!newCategoryForm.name.trim()) {
+    ElMessage.warning('请输入分类名称')
+    return
+  }
+  savingCategory.value = true
+  try {
+    await consoleApi.post('/v1/api-categories', {
+      name: newCategoryForm.name.trim(),
+      description: newCategoryForm.description.trim() || undefined,
+    })
+    ElMessage.success(`分类「${newCategoryForm.name.trim()}」已创建`)
+    newCategoryForm.name = ''
+    newCategoryForm.description = ''
+    await loadApis()
+  } finally {
+    savingCategory.value = false
+  }
+}
+
+async function deleteCategory(cat: ApiCategoryItem) {
+  await ElMessageBox.confirm(`删除分类「${cat.name}」后，该分类下的接口将自动归入「未分类」，确定删除吗？`, '删除接口分类', {
+    type: 'warning',
+    confirmButtonText: '确认删除',
+    cancelButtonText: '取消',
+  })
+  await consoleApi.delete(`/v1/api-categories/${cat.id}`)
+  ElMessage.success(`已删除分类「${cat.name}」`)
+  if (selectedCategory.value === cat.name) selectedCategory.value = ''
+  await loadApis()
+}
+
+async function updateSelectedApiCategory(newCat: string) {
+  if (!selectedApi.value) return
+  const { data } = await consoleApi.put(`/v1/apis/${selectedApi.value.id}`, { category: newCat })
+  selectedApi.value = data.data
+  ElMessage.success(`已更新接口分类为「${selectedApi.value?.category || '未分类'}」`)
+  await loadApis()
+}
+
 async function createApi() {
+  if (!apiForm.code.trim() || !apiForm.name.trim() || !apiForm.apiPath.trim()) {
+    ElMessage.warning('请填写 API 编码、名称和路由路径')
+    return
+  }
   creatingApi.value = true
   try {
     const { data } = await consoleApi.post('/v1/apis', apiForm)
@@ -118,9 +229,13 @@ async function createApi() {
   }
 }
 
-async function openWorkbench(api: DataApiItem) {
+async function openWorkbench(api: DataApiItem, updateRoute = true) {
   selectedApi.value = api
+  dirty.value = false
   dryRunResult.value = null
+  if (updateRoute && Number(route.query.api) !== api.id) {
+    await router.push({ query: { ...route.query, api: String(api.id) } })
+  }
   const { data } = await consoleApi.get(`/v1/apis/${api.id}/versions`)
   versions.value = data.data || []
   if (versions.value.length > 0) {
@@ -130,20 +245,48 @@ async function openWorkbench(api: DataApiItem) {
   }
 }
 
-function backToList() {
+async function backToList() {
+  if (!(await confirmDiscard())) return
   selectedApi.value = null
   selectedVersionId.value = null
   dryRunResult.value = null
+  dirty.value = false
+  await router.push({ query: {} })
+}
+
+async function confirmDiscard() {
+  if (!dirty.value) return true
+  try {
+    await ElMessageBox.confirm('当前版本修改尚未保存，确定放弃吗？', '未保存的修改', {
+      type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '继续编辑',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function requestSelectVersion(version: ApiVersionItem) {
+  if (selectedVersionId.value === version.id || !(await confirmDiscard())) return
+  selectVersion(version)
+}
+
+async function requestNewVersion() {
+  if (!(await confirmDiscard())) return
+  startNewDraftVersion()
 }
 
 function selectVersion(ver: ApiVersionItem) {
+  restoring.value = true
+  dirty.value = false
+  dryRunResult.value = null
   selectedVersionId.value = ver.id
   verForm.datasourceId = ver.datasourceId
   verForm.versionTag = ver.versionTag
   verForm.queryMode = ver.queryMode
   verForm.datasetName = ver.datasetName || ''
   verForm.queryTemplate = ver.queryTemplate || ''
-  const parsedParams = parseJsonSafe<Array<{ name: string; type?: string; required?: boolean; defaultValue?: unknown }>>(
+  const parsedParams = parseJsonSafe<Array<{ name: string; type?: string; required?: boolean; defaultValue?: unknown; pattern?: string }>>(
     ver.paramSchema,
     [],
   )
@@ -152,21 +295,51 @@ function selectVersion(ver: ApiVersionItem) {
     type: (p.type as ParamDef['type']) || 'STRING',
     required: Boolean(p.required),
     defaultValue: p.defaultValue !== undefined && p.defaultValue !== null ? String(p.defaultValue) : '',
+    pattern: p.pattern || '',
   }))
+  verForm.responseSchemaText = ver.responseSchema || '{"type":"object","properties":{}}'
   verForm.maskingRules = parseJsonSafe<MaskingDef[]>(ver.maskingRules, [])
-  const cacheCfg = parseJsonSafe<{ enabled?: boolean }>(ver.cacheConfig, { enabled: true })
+  const cacheCfg = parseJsonSafe<{
+    enabled?: boolean; l1TtlSeconds?: number; l2TtlSeconds?: number; staleTtlSeconds?: number
+    cacheHitCountsQuota?: boolean; staleCacheCountsQuota?: boolean
+  }>(ver.cacheConfig, { enabled: true })
   verForm.enableCache = Boolean(cacheCfg.enabled)
+  verForm.l1TtlSeconds = cacheCfg.l1TtlSeconds || 30
+  verForm.l2TtlSeconds = cacheCfg.l2TtlSeconds || 60
+  verForm.staleTtlSeconds = cacheCfg.staleTtlSeconds || 300
+  verForm.cacheHitCountsQuota = cacheCfg.cacheHitCountsQuota !== false
+  verForm.staleCacheCountsQuota = cacheCfg.staleCacheCountsQuota === true
+  const guardrail = parseJsonSafe<{
+    maxPageSize?: number; maxOffset?: number; queryTimeoutMs?: number; enableCursor?: boolean
+  }>(ver.guardrailConfig, {})
+  verForm.maxPageSize = guardrail.maxPageSize || 1000
+  verForm.maxOffset = guardrail.maxOffset || 10000
+  verForm.queryTimeoutMs = guardrail.queryTimeoutMs || 10000
+  verForm.enableCursor = guardrail.enableCursor === true
+  const wizard = parseJsonSafe<{
+    selectFields?: string[]; sortableFields?: string[]; defaultSortField?: string; defaultSortDirection?: string
+  }>(ver.wizardConfig, {})
+  verForm.selectFields = (wizard.selectFields || ['*']).join(',')
+  verForm.sortableFields = (wizard.sortableFields || []).join(',')
+  verForm.defaultSortField = wizard.defaultSortField || ''
+  verForm.defaultSortDirection = wizard.defaultSortDirection || 'DESC'
   syncDryRunTemplateParams()
+  nextTick(() => { restoring.value = false })
 }
 
 function startNewDraftVersion() {
+  restoring.value = true
+  dirty.value = false
+  dryRunResult.value = null
   selectedVersionId.value = 'new'
-  const nextNum = versions.value.length + 1
+  let nextNum = versions.value.length + 1
+  while (versions.value.some((version) => version.versionTag === `v${nextNum}`)) nextNum += 1
   verForm.versionTag = `v${nextNum}`
   if (!verForm.datasourceId && datasources.value.length > 0) {
     verForm.datasourceId = datasources.value[0].id
   }
   syncDryRunTemplateParams()
+  nextTick(() => { restoring.value = false })
 }
 
 function syncDryRunTemplateParams() {
@@ -174,7 +347,10 @@ function syncDryRunTemplateParams() {
   for (const p of verForm.params) {
     if (!p.name.trim()) continue
     if (p.defaultValue !== '') {
-      sample[p.name] = p.type === 'INTEGER' || p.type === 'NUMBER' ? Number(p.defaultValue) : p.defaultValue
+      if (p.type === 'INTEGER' || p.type === 'NUMBER') sample[p.name] = Number(p.defaultValue)
+      else if (p.type === 'BOOLEAN') sample[p.name] = p.defaultValue === 'true'
+      else if (p.type === 'ARRAY') sample[p.name] = p.defaultValue.split(',').map((item) => item.trim()).filter(Boolean)
+      else sample[p.name] = p.defaultValue
     } else if (p.type === 'INTEGER' || p.type === 'NUMBER') {
       sample[p.name] = 1
     } else if (p.type === 'BOOLEAN') {
@@ -187,7 +363,7 @@ function syncDryRunTemplateParams() {
 }
 
 function addParamRow() {
-  verForm.params.push({ name: '', type: 'STRING', required: false, defaultValue: '' })
+  verForm.params.push({ name: '', type: 'STRING', required: false, defaultValue: '', pattern: '' })
 }
 
 function removeParamRow(idx: number) {
@@ -207,40 +383,69 @@ async function createVersion() {
     ElMessage.warning('请先选择绑定的数据源')
     return
   }
+  if (!verForm.versionTag.trim() || !verForm.datasetName.trim()) {
+    ElMessage.warning('请填写版本号和主 Dataset')
+    return
+  }
+  if (verForm.queryMode === 'TEMPLATE' && !verForm.queryTemplate.trim()) {
+    ElMessage.warning('Template 模式必须填写 SQL 或 ES Query DSL')
+    return
+  }
+  try {
+    JSON.parse(verForm.responseSchemaText)
+  } catch {
+    ElMessage.warning('响应 Schema 必须是合法 JSON')
+    return
+  }
   savingVersion.value = true
   try {
-    const cleanParams = verForm.params
-      .filter((p) => p.name.trim())
-      .map((p) => ({
-        name: p.name.trim(),
-        type: p.type,
-        required: p.required,
-        ...(p.defaultValue !== '' ? { defaultValue: p.defaultValue } : {}),
-      }))
+    const cleanParams = verForm.params.filter((p) => p.name.trim()).map((p) => ({
+      name: p.name.trim(), type: p.type, required: p.required,
+      ...(p.pattern ? { pattern: p.pattern } : {}),
+      ...(p.defaultValue !== '' ? {
+        defaultValue: p.type === 'ARRAY' ? p.defaultValue.split(',').map((item) => item.trim()).filter(Boolean) : p.defaultValue,
+      } : {}),
+    }))
     const cleanMasking = verForm.maskingRules.filter((m) => m.field.trim())
-    const cacheConfig = JSON.stringify({
-      enabled: verForm.enableCache,
-      l1Enabled: verForm.enableCache,
-      l1TtlSeconds: 30,
-      l2TtlSeconds: 60,
-      staleTtlSeconds: 300,
-      cacheHitCountsQuota: true,
-    })
-    const { data } = await consoleApi.post(`/v1/apis/${selectedApi.value.id}/versions`, {
+    const payload = {
       datasourceId: verForm.datasourceId,
       versionTag: verForm.versionTag,
       queryMode: verForm.queryMode,
       datasetName: verForm.datasetName,
       queryTemplate: verForm.queryTemplate,
+      wizardConfig: JSON.stringify({
+        datasetName: verForm.datasetName,
+        selectFields: verForm.selectFields.split(',').map((item) => item.trim()).filter(Boolean),
+        filters: [],
+        sortableFields: verForm.sortableFields.split(',').map((item) => item.trim()).filter(Boolean),
+        defaultSortField: verForm.defaultSortField,
+        defaultSortDirection: verForm.defaultSortDirection,
+      }),
       paramSchema: JSON.stringify(cleanParams),
-      cacheConfig,
+      responseSchema: verForm.responseSchemaText,
+      guardrailConfig: JSON.stringify({
+        maxPageSize: verForm.maxPageSize, maxOffset: verForm.maxOffset,
+        queryTimeoutMs: verForm.queryTimeoutMs, enableCursor: verForm.enableCursor,
+      }),
+      cacheConfig: JSON.stringify({
+        enabled: verForm.enableCache, l1Enabled: verForm.enableCache,
+        l1TtlSeconds: verForm.l1TtlSeconds, l2TtlSeconds: verForm.l2TtlSeconds,
+        staleTtlSeconds: verForm.staleTtlSeconds,
+        cacheHitCountsQuota: verForm.cacheHitCountsQuota,
+        staleCacheCountsQuota: verForm.staleCacheCountsQuota,
+      }),
       maskingRules: JSON.stringify(cleanMasking),
-    })
-    ElMessage.success(`草稿版本 ${verForm.versionTag} 已创建，可直接点击右侧「运行脱敏试跑」验证`)
-    await openWorkbench(selectedApi.value)
+    }
+    const { data } = isNewVersionMode.value
+      ? await consoleApi.post(`/v1/apis/${selectedApi.value.id}/versions`, payload)
+      : await consoleApi.put(`/v1/api-versions/${currentVersion.value?.id}`, payload)
+    ElMessage.success(`草稿版本 ${verForm.versionTag} 已保存，可继续编辑或运行脱敏试跑`)
+    dirty.value = false
+    const api = selectedApi.value
+    if (api) await openWorkbench(api, false)
     if (data.data?.id) {
-      const created = versions.value.find((v) => v.id === data.data.id)
-      if (created) selectVersion(created)
+      const saved = versions.value.find((v) => v.id === data.data.id)
+      if (saved) selectVersion(saved)
     }
   } finally {
     savingVersion.value = false
@@ -249,6 +454,11 @@ async function createVersion() {
 
 async function publishCurrentVersion() {
   if (!currentVersion.value || !selectedApi.value) return
+  await ElMessageBox.confirm(
+    `发布后 ${currentVersion.value.versionTag} 的执行契约将永久冻结。确定发布吗？`,
+    '发布 API Version',
+    { type: 'warning', confirmButtonText: '确认发布', cancelButtonText: '取消' },
+  )
   publishing.value = true
   try {
     await consoleApi.post(`/v1/api-versions/${currentVersion.value.id}/publish`)
@@ -259,7 +469,32 @@ async function publishCurrentVersion() {
   }
 }
 
+async function changeVersionStatus(target: 'PUBLISHED' | 'DEPRECATED' | 'OFFLINE') {
+  if (!currentVersion.value || !selectedApi.value) return
+  const consequences = {
+    PUBLISHED: '重新启用后，已审批的版本订阅可以继续调用。',
+    DEPRECATED: '废弃后现有订阅仍可调用，但 Portal 不再接受新订阅。',
+    OFFLINE: '下线后所有调用立即返回 404，确定继续吗？',
+  }
+  await ElMessageBox.confirm(consequences[target], `${statusLabels[target]}版本`, { type: 'warning' })
+  await consoleApi.post(`/v1/api-versions/${currentVersion.value.id}/status/${target}`)
+  ElMessage.success(`版本已${statusLabels[target]}`)
+  await openWorkbench(selectedApi.value, false)
+}
+
+async function clearCache() {
+  if (!currentVersion.value || !selectedApi.value) return
+  await ElMessageBox.confirm('将递增 Cache Epoch，L1/L2/Stale Cache 都会立即失效。', '清空版本缓存', { type: 'warning' })
+  await consoleApi.post(`/v1/api-versions/${currentVersion.value.id}/clear-cache`)
+  ElMessage.success('版本缓存已失效')
+  await openWorkbench(selectedApi.value, false)
+}
+
 async function runDryRun() {
+  if (dirty.value) {
+    ElMessage.warning('请先保存草稿，再试跑最新配置')
+    return
+  }
   if (!currentVersion.value) {
     ElMessage.warning('请先保存为草稿版本后再执行脱敏试跑')
     return
@@ -272,6 +507,7 @@ async function runDryRun() {
     return
   }
   runningDryRun.value = true
+  dryRunResult.value = null
   try {
     const { data } = await consoleApi.post(`/v1/api-versions/${currentVersion.value.id}/dry-run`, parsedParams)
     dryRunResult.value = data.data
@@ -280,11 +516,32 @@ async function runDryRun() {
   }
 }
 
-onMounted(loadApis)
+watch(() => session.currentWorkspaceId, async () => {
+  selectedApi.value = null
+  selectedVersionId.value = null
+  dirty.value = false
+  await loadApis()
+  const routeApi = apis.value.find((api) => api.id === Number(route.query.api))
+  if (routeApi) await openWorkbench(routeApi, false)
+}, { immediate: true })
+watch(() => route.query.api, async (id) => {
+  if (!id && selectedApi.value) {
+    selectedApi.value = null
+    selectedVersionId.value = null
+    dirty.value = false
+  } else if (id && Number(id) !== selectedApi.value?.id) {
+    const api = apis.value.find((item) => item.id === Number(id))
+    if (api) await openWorkbench(api, false)
+  }
+})
+watch(verForm, () => {
+  if (!restoring.value) dirty.value = true
+}, { deep: true })
+onBeforeRouteLeave(() => confirmDiscard())
 </script>
 
 <template>
-  <!-- Mode 1: API Directory + Inline Collapsible Quick-Create Panel (Zero Modals!) -->
+  <!-- Mode 1: API Directory + Inline Collapsible Quick-Create Panel -->
   <div v-if="!selectedApi">
     <el-card shadow="never">
       <template #header>
@@ -295,12 +552,62 @@ onMounted(loadApis)
           </div>
           <div style="display: flex; gap: 8px">
             <el-input v-model="keyword" placeholder="搜索名称 / 编码 / 路径" clearable :prefix-icon="Search" style="width: 240px" />
-            <el-button type="primary" :icon="Plus" @click="showCreateApiPanel = !showCreateApiPanel">
+            <el-button type="primary" :icon="Plus" :disabled="!session.canDevelopCurrentWorkspace" @click="showCreateApiPanel = !showCreateApiPanel">
               {{ showCreateApiPanel ? '收起新建表单' : '新建 Data API' }}
             </el-button>
           </div>
         </div>
       </template>
+
+      <div class="cat-filter-bar">
+        <div class="cat-pills">
+          <button
+            type="button"
+            class="cat-pill"
+            :class="{ active: selectedCategory === '' }"
+            @click="selectedCategory = ''"
+          >
+            全部分类 <span class="pill-count">{{ apis.length }}</span>
+          </button>
+          <button
+            v-for="cat in categoryOptions"
+            :key="cat"
+            type="button"
+            class="cat-pill"
+            :class="{ active: selectedCategory === cat }"
+            @click="selectedCategory = cat"
+          >
+            {{ cat }} <span class="pill-count">{{ categoryCounts[cat] || 0 }}</span>
+          </button>
+        </div>
+        <el-button
+          v-if="session.canDevelopCurrentWorkspace"
+          size="small"
+          plain
+          @click="showCategoryManager = !showCategoryManager"
+        >
+          {{ showCategoryManager ? '收起分类管理' : '管理分类' }}
+        </el-button>
+      </div>
+
+      <div v-if="showCategoryManager" class="cat-manager-box">
+        <div class="cat-manager-form">
+          <el-input v-model="newCategoryForm.name" placeholder="新分类名称（如：供应链数据）" style="width: 220px" @keyup.enter="addCategory" />
+          <el-input v-model="newCategoryForm.description" placeholder="分类简介（可选）" style="width: 280px" @keyup.enter="addCategory" />
+          <el-button type="primary" :loading="savingCategory" @click="addCategory">新增分类</el-button>
+        </div>
+        <div class="cat-manager-tags">
+          <el-tag
+            v-for="cat in categories"
+            :key="cat.id"
+            :closable="session.isSuperAdmin"
+            size="large"
+            @close="deleteCategory(cat)"
+          >
+            {{ cat.name }}
+          </el-tag>
+        </div>
+      </div>
 
       <div v-if="showCreateApiPanel" class="inline-create-box">
         <div class="inline-create-title">快速注册 Data API（创建后直接进入 SQL/DSL 与脱敏试跑工作台）</div>
@@ -308,6 +615,18 @@ onMounted(loadApis)
           <div class="create-grid">
             <el-form-item label="编码"><el-input v-model="apiForm.code" placeholder="如 order_search" /></el-form-item>
             <el-form-item label="名称"><el-input v-model="apiForm.name" placeholder="如 订单分页查询" /></el-form-item>
+            <el-form-item label="接口分类（支持自建）">
+              <el-select
+                v-model="apiForm.category"
+                filterable
+                allow-create
+                default-first-option
+                placeholder="选择或输入新分类"
+                style="width: 100%"
+              >
+                <el-option v-for="cat in categoryOptions" :key="cat" :value="cat" :label="cat" />
+              </el-select>
+            </el-form-item>
             <el-form-item label="HTTP 方法">
               <el-radio-group v-model="apiForm.httpMethod">
                 <el-radio-button value="GET">GET</el-radio-button>
@@ -321,7 +640,7 @@ onMounted(loadApis)
                 <el-option value="OPEN" label="OPEN（自动审批）" />
               </el-select>
             </el-form-item>
-            <el-form-item label="说明"><el-input v-model="apiForm.description" placeholder="可选，接口用途说明" /></el-form-item>
+            <el-form-item label="说明" style="grid-column: span 3"><el-input v-model="apiForm.description" placeholder="可选，接口用途说明" /></el-form-item>
           </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px">
             <el-button @click="showCreateApiPanel = false">取消</el-button>
@@ -331,8 +650,13 @@ onMounted(loadApis)
       </div>
 
       <el-table :data="filteredApis" class="clickable" @row-click="openWorkbench" empty-text="暂无 Data API">
-        <el-table-column prop="code" label="编码" width="170" />
-        <el-table-column prop="name" label="名称" min-width="180" />
+        <el-table-column prop="code" label="编码" width="160" />
+        <el-table-column prop="name" label="名称" min-width="170" />
+        <el-table-column prop="category" label="分类" width="120">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain">{{ row.category || '未分类' }}</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="httpMethod" label="方法" width="90">
           <template #default="{ row }">
             <el-tag :type="row.httpMethod === 'GET' ? 'primary' : 'warning'">{{ row.httpMethod }}</el-tag>
@@ -356,7 +680,7 @@ onMounted(loadApis)
     </el-card>
   </div>
 
-  <!-- Mode 2: Full-Page Split API Design & Live Dry-Run Workbench (Zero Modals!) -->
+  <!-- Mode 2: Full-Page Split API Design & Live Dry-Run Workbench -->
   <div v-else class="workbench-page">
     <el-card shadow="never" class="wb-topbar">
       <div class="card-bar">
@@ -365,6 +689,19 @@ onMounted(loadApis)
           <span class="title-lg">{{ selectedApi.name }}</span>
           <el-tag :type="selectedApi.httpMethod === 'GET' ? 'primary' : 'warning'">{{ selectedApi.httpMethod }}</el-tag>
           <code>{{ selectedApi.apiPath }}</code>
+          <el-select
+            :model-value="selectedApi.category || '未分类'"
+            size="small"
+            filterable
+            allow-create
+            default-first-option
+            :disabled="!session.canDevelopCurrentWorkspace"
+            style="width: 136px"
+            placeholder="接口分类"
+            @change="updateSelectedApiCategory"
+          >
+            <el-option v-for="cat in categoryOptions" :key="cat" :value="cat" :label="cat" />
+          </el-select>
           <el-divider direction="vertical" />
           <div class="version-pills">
             <el-button
@@ -372,16 +709,16 @@ onMounted(loadApis)
               :key="v.id"
               size="small"
               :type="selectedVersionId === v.id ? 'primary' : 'default'"
-              @click="selectVersion(v)"
+              @click="requestSelectVersion(v)"
             >
-              {{ v.versionTag }} · {{ v.status === 'PUBLISHED' ? '已发布' : '草稿' }}
+              {{ v.versionTag }} · {{ statusLabels[v.status] || v.status }}
             </el-button>
             <el-button
               size="small"
               :type="isNewVersionMode ? 'primary' : 'default'"
               plain
               :icon="Plus"
-              @click="startNewDraftVersion"
+              @click="requestNewVersion"
             >
               新建草稿版本
             </el-button>
@@ -389,11 +726,17 @@ onMounted(loadApis)
         </div>
 
         <div style="display: flex; gap: 8px">
-          <el-button v-if="isNewVersionMode" type="primary" :loading="savingVersion" @click="createVersion">
+          <el-button v-if="versionEditable && session.canDevelopCurrentWorkspace" type="primary" :loading="savingVersion" @click="createVersion">
             保存草稿版本
           </el-button>
+          <el-button v-if="currentVersion && currentVersion.status !== 'DRAFT'" @click="clearCache">清缓存</el-button>
+          <el-button v-if="currentVersion?.status === 'PUBLISHED'" @click="changeVersionStatus('DEPRECATED')">废弃</el-button>
+          <el-button v-if="currentVersion && ['PUBLISHED', 'DEPRECATED'].includes(currentVersion.status)"
+            type="danger" plain @click="changeVersionStatus('OFFLINE')">下线</el-button>
+          <el-button v-if="currentVersion && ['DEPRECATED', 'OFFLINE'].includes(currentVersion.status)"
+            type="success" plain @click="changeVersionStatus('PUBLISHED')">重新启用</el-button>
           <el-button
-            v-if="currentVersion && currentVersion.status === 'DRAFT'"
+            v-if="currentVersion && currentVersion.status === 'DRAFT' && session.canDevelopCurrentWorkspace"
             type="success"
             :icon="Promotion"
             :loading="publishing"
@@ -414,13 +757,20 @@ onMounted(loadApis)
               {{ isNewVersionMode ? `新建草稿版本（${verForm.versionTag}）` : `版本契约详情 · ${currentVersion?.versionTag}` }}
             </span>
             <el-tag v-if="currentVersion" :type="currentVersion.status === 'PUBLISHED' ? 'success' : 'info'">
-              {{ currentVersion.status === 'PUBLISHED' ? '已发布（契约只读，变更请新建版本）' : '草稿态' }}
+              {{ statusLabels[currentVersion.status] || currentVersion.status }}
+              {{ currentVersion.status === 'DRAFT' ? '（可编辑）' : '（契约只读，变更请新建版本）' }}
             </el-tag>
           </div>
         </template>
 
-        <el-form :model="verForm" label-position="top" :disabled="!isNewVersionMode">
+        <el-form :model="verForm" label-position="top" :disabled="!versionEditable || !session.canDevelopCurrentWorkspace">
           <div class="meta-grid">
+            <el-form-item label="查询模式">
+              <el-radio-group v-model="verForm.queryMode">
+                <el-radio-button value="TEMPLATE">Template</el-radio-button>
+                <el-radio-button value="WIZARD">Wizard</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
             <el-form-item label="版本号"><el-input v-model="verForm.versionTag" placeholder="v1 / v2" /></el-form-item>
             <el-form-item label="绑定数据源">
               <el-select v-model="verForm.datasourceId" style="width: 100%">
@@ -433,13 +783,39 @@ onMounted(loadApis)
             </el-form-item>
           </div>
 
-          <el-form-item label="动态 SQL / Elasticsearch Query DSL（支持 MyBatis <if>/<foreach> 与 #{param}，严禁 ${}）">
+          <el-form-item v-if="verForm.queryMode === 'TEMPLATE'"
+            label="动态 SQL / Elasticsearch Query DSL（支持 MyBatis <if>/<foreach> 与 #{param}，严禁 ${}）">
             <el-input v-model="verForm.queryTemplate" type="textarea" :rows="7" class="code-input" />
           </el-form-item>
+          <div v-else class="create-grid">
+            <el-form-item label="返回字段（逗号分隔）"><el-input v-model="verForm.selectFields" placeholder="id,order_no,amount" /></el-form-item>
+            <el-form-item label="可排序字段"><el-input v-model="verForm.sortableFields" placeholder="id,created_at" /></el-form-item>
+            <el-form-item label="默认排序字段"><el-input v-model="verForm.defaultSortField" /></el-form-item>
+            <el-form-item label="排序方向">
+              <el-select v-model="verForm.defaultSortDirection"><el-option value="ASC" /><el-option value="DESC" /></el-select>
+            </el-form-item>
+          </div>
+
+          <el-form-item label="响应 Schema（JSON Schema 对象，供 OpenAPI 使用）">
+            <el-input v-model="verForm.responseSchemaText" type="textarea" :rows="4" class="code-input" />
+          </el-form-item>
+          <div class="create-grid">
+            <el-form-item label="最大 Page Size"><el-input-number v-model="verForm.maxPageSize" :min="1" /></el-form-item>
+            <el-form-item label="最大 Offset"><el-input-number v-model="verForm.maxOffset" :min="1" /></el-form-item>
+            <el-form-item label="查询超时 (ms)"><el-input-number v-model="verForm.queryTimeoutMs" :min="100" :step="500" /></el-form-item>
+            <el-form-item label="游标分页"><el-switch v-model="verForm.enableCursor" /></el-form-item>
+          </div>
+          <div v-if="verForm.enableCache" class="create-grid">
+            <el-form-item label="L1 TTL (秒)"><el-input-number v-model="verForm.l1TtlSeconds" :min="1" /></el-form-item>
+            <el-form-item label="L2 TTL (秒)"><el-input-number v-model="verForm.l2TtlSeconds" :min="1" /></el-form-item>
+            <el-form-item label="Stale TTL (秒)"><el-input-number v-model="verForm.staleTtlSeconds" :min="0" /></el-form-item>
+            <el-form-item label="缓存命中计配额"><el-switch v-model="verForm.cacheHitCountsQuota" /></el-form-item>
+            <el-form-item label="陈旧缓存计配额"><el-switch v-model="verForm.staleCacheCountsQuota" /></el-form-item>
+          </div>
 
           <div class="section-head">
             <span>入参校验契约（paramSchema，限流与扣配额前自动校验）</span>
-            <el-button v-if="isNewVersionMode" size="small" plain :icon="Plus" @click="addParamRow">添加参数</el-button>
+            <el-button v-if="versionEditable" size="small" plain :icon="Plus" @click="addParamRow">添加参数</el-button>
           </div>
           <el-table :data="verForm.params" size="small" border style="margin-bottom: 16px" empty-text="无声明参数">
             <el-table-column label="参数名" min-width="120">
@@ -452,6 +828,7 @@ onMounted(loadApis)
                   <el-option value="INTEGER" label="INTEGER" />
                   <el-option value="NUMBER" label="NUMBER" />
                   <el-option value="BOOLEAN" label="BOOLEAN" />
+                  <el-option value="ARRAY" label="ARRAY" />
                 </el-select>
               </template>
             </el-table-column>
@@ -459,9 +836,12 @@ onMounted(loadApis)
               <template #default="{ row }"><el-checkbox v-model="row.required" /></template>
             </el-table-column>
             <el-table-column label="默认值" min-width="100">
-              <template #default="{ row }"><el-input v-model="row.defaultValue" size="small" placeholder="可选" /></template>
+              <template #default="{ row }"><el-input v-model="row.defaultValue" size="small" placeholder="ARRAY 用逗号分隔" /></template>
             </el-table-column>
-            <el-table-column v-if="isNewVersionMode" label="" width="64" align="center">
+            <el-table-column label="正则约束" min-width="130">
+              <template #default="{ row }"><el-input v-model="row.pattern" size="small" placeholder="可选" /></template>
+            </el-table-column>
+            <el-table-column v-if="versionEditable" label="" width="64" align="center">
               <template #default="{ $index }">
                 <el-button link type="danger" size="small" @click="removeParamRow($index)">删除</el-button>
               </template>
@@ -470,7 +850,7 @@ onMounted(loadApis)
 
           <div class="section-head">
             <span>字段脱敏规则（Dry-Run 与生产网关强制执行，零明文回显）</span>
-            <el-button v-if="isNewVersionMode" size="small" plain :icon="Plus" @click="addMaskingRow">添加脱敏字段</el-button>
+            <el-button v-if="versionEditable" size="small" plain :icon="Plus" @click="addMaskingRow">添加脱敏字段</el-button>
           </div>
           <el-table :data="verForm.maskingRules" size="small" border empty-text="无脱敏规则">
             <el-table-column label="返回字段名" min-width="150">
@@ -483,11 +863,24 @@ onMounted(loadApis)
                   <el-option value="ID_CARD" label="ID_CARD（身份证）" />
                   <el-option value="EMAIL" label="EMAIL（邮箱）" />
                   <el-option value="BANK_CARD" label="BANK_CARD（银行卡）" />
+                  <el-option value="CHINESE_NAME" label="CHINESE_NAME（中文姓名）" />
+                  <el-option value="FIXED_PHONE" label="FIXED_PHONE（固定电话）" />
+                  <el-option value="ADDRESS" label="ADDRESS（地址）" />
+                  <el-option value="REGEX" label="REGEX（自定义正则）" />
                   <el-option value="FULL_MASK" label="FULL_MASK（全掩码）" />
                 </el-select>
               </template>
             </el-table-column>
-            <el-table-column v-if="isNewVersionMode" label="" width="64" align="center">
+            <el-table-column label="正则 / 替换值" min-width="180">
+              <template #default="{ row }">
+                <template v-if="row.strategy === 'REGEX'">
+                  <el-input v-model="row.regexPattern" size="small" placeholder="正则" style="margin-bottom: 4px" />
+                  <el-input v-model="row.regexReplacement" size="small" placeholder="替换值，默认 ***" />
+                </template>
+                <span v-else>-</span>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="versionEditable" label="" width="64" align="center">
               <template #default="{ $index }">
                 <el-button link type="danger" size="small" @click="removeMaskingRow($index)">删除</el-button>
               </template>
@@ -505,7 +898,7 @@ onMounted(loadApis)
               type="primary"
               :icon="CaretRight"
               :loading="runningDryRun"
-              :disabled="!currentVersion"
+              :disabled="!currentVersion || dirty || !session.canDevelopCurrentWorkspace"
               @click="runDryRun"
             >
               运行试跑
@@ -571,6 +964,25 @@ onMounted(loadApis)
   border-radius: 8px;
 }
 .inline-create-title { font-weight: 600; margin-bottom: 12px; color: #1677ff; }
+.cat-filter-bar {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  flex-wrap: wrap; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #f0f2f5;
+}
+.cat-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cat-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
+  font-size: 13px; color: var(--el-text-color-regular); background: #f5f7fa;
+  border: 1px solid transparent; border-radius: 16px; cursor: pointer; transition: all 0.15s;
+}
+.cat-pill:hover { color: #1677ff; background: #e6f4ff; }
+.cat-pill.active { color: #fff; background: #1677ff; font-weight: 500; }
+.pill-count { font-size: 11px; opacity: 0.85; }
+.cat-manager-box {
+  margin-bottom: 14px; padding: 12px 14px; background: #fafcff;
+  border: 1px dashed #91caff; border-radius: 8px;
+}
+.cat-manager-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.cat-manager-tags { display: flex; gap: 8px; flex-wrap: wrap; }
 .create-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
 .workbench-page { display: flex; flex-direction: column; gap: 14px; }
 .version-pills { display: flex; gap: 6px; flex-wrap: wrap; }

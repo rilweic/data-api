@@ -200,6 +200,7 @@ public class MySqlQueryExecutor {
         int timeoutSec = Math.max(1, (int) Math.ceil(timeoutMs / 1000.0));
         int maxRows = (guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000) + 1;
         String taggedSql = tracker != null ? tracker.tagSql(sql) : sql;
+        boolean completedNormally = false;
 
         try (Connection conn = dataSource.getConnection()) {
             long connectionId = -1L;
@@ -222,7 +223,7 @@ public class MySqlQueryExecutor {
 
             try (PreparedStatement ps = conn.prepareStatement(taggedSql)) {
                 if (tracker != null && connectionId > 0) {
-                    tracker.bind(dataSource, connectionId, ps);
+                    tracker.bind(dataSource, connectionId, ps, conn);
                 }
                 ps.setQueryTimeout(timeoutSec);
                 ps.setMaxRows(maxRows);
@@ -245,6 +246,7 @@ public class MySqlQueryExecutor {
                         rows = rows.subList(0, pageSize);
                     }
                     long latency = System.currentTimeMillis() - start;
+                    completedNormally = true;
                     return QueryExecutionResult.builder()
                             .rows(rows)
                             .renderedQuery(sql)
@@ -256,6 +258,10 @@ public class MySqlQueryExecutor {
                                     .hasMore(hasMore)
                                     .build())
                             .build();
+                }
+            } finally {
+                if (tracker != null) {
+                    tracker.closeConnection(conn, completedNormally);
                 }
             }
         } catch (SQLTimeoutException e) {
