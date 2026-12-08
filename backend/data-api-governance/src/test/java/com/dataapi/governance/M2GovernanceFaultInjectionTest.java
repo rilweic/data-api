@@ -171,6 +171,7 @@ class M2GovernanceFaultInjectionTest {
             redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
             redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
             redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId));
             redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
             leaseMgr.seedFreshEndpointEpochIfAbsent(peId);
 
@@ -247,6 +248,7 @@ class M2GovernanceFaultInjectionTest {
         redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
 
         try (PhysicalConcurrencyLeaseManager activeReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
@@ -306,16 +308,17 @@ class M2GovernanceFaultInjectionTest {
                 PhysicalConcurrencyLeaseManager.physicalEpochKey(peId),
                 PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId),
                 PhysicalConcurrencyLeaseManager.datasourceKey(dsId)));
-        AtomicReference<String> topology = new AtomicReference<>("master-a");
 
-        try (PhysicalConcurrencyLeaseManager oldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L, topology::get);
-             PhysicalConcurrencyLeaseManager coldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L, topology::get)) {
+        try (PhysicalConcurrencyLeaseManager oldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L);
+             PhysicalConcurrencyLeaseManager coldReplica = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
             oldReplica.seedFreshEndpointEpochIfAbsent(peId);
             assertThat(oldReplica.executeBounded(peId, 1, dsId, 1, 1000L, 5000L,
                     () -> "old-primary", null)).isEqualTo("old-primary");
             String oldEpoch = redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+            String liveMaster = redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId));
+            assertThat(liveMaster).matches("[0-9a-f]{40}:[0-9a-f]{40}");
 
-            topology.set("master-b");
+            redis.opsForValue().set(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId), "previous-master");
             redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
             redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
 
@@ -328,7 +331,40 @@ class M2GovernanceFaultInjectionTest {
                     .isNotEqualTo(oldEpoch);
             assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId))).isNotNull();
             assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId)))
-                    .isEqualTo("master-b");
+                    .isEqualTo(liveMaster);
+        }
+    }
+
+    @Test
+    void lostPhysicalLeaseDuringOriginPreparationPreventsDispatch() {
+        StringRedisTemplate redis = createRedisTemplate();
+        long peId = 99_402L;
+        long dsId = 99_502L;
+        String physicalSlots = PhysicalConcurrencyLeaseManager.physicalKey(peId);
+        String datasourceSlots = PhysicalConcurrencyLeaseManager.datasourceKey(dsId);
+        List<String> fixtureKeys = List.of(physicalSlots, PhysicalConcurrencyLeaseManager.physicalDrainKey(peId),
+                PhysicalConcurrencyLeaseManager.physicalEpochKey(peId), PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId),
+                datasourceSlots, PhysicalConcurrencyLeaseManager.datasourceDrainKey(dsId));
+        redis.delete(fixtureKeys);
+
+        AtomicInteger originCalls = new AtomicInteger();
+        try (PhysicalConcurrencyLeaseManager manager = new PhysicalConcurrencyLeaseManager(redis, 1500L)) {
+            manager.seedFreshEndpointEpochIfAbsent(peId);
+            assertThatThrownBy(() -> manager.executeBounded(peId, 1, dsId, 1, 2000L, 5000L,
+                    beforeDispatch -> {
+                        assertThat(redis.opsForZSet().zCard(datasourceSlots)).isEqualTo(1L);
+                        redis.delete(physicalSlots);
+                        beforeDispatch.run();
+                        return originCalls.incrementAndGet();
+                    }, null, () -> true))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(error -> ((BusinessException) error).getErrorCode())
+                    .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+            assertThat(originCalls.get()).isZero();
+            assertThat(redis.opsForValue().get(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId))).isNotNull();
+            assertThat(redis.opsForZSet().zCard(datasourceSlots)).isZero();
+        } finally {
+            redis.delete(fixtureKeys);
         }
     }
 
@@ -362,6 +398,7 @@ class M2GovernanceFaultInjectionTest {
         redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
         redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsDryRun));
 
@@ -528,6 +565,7 @@ class M2GovernanceFaultInjectionTest {
         redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalTopologyKey(peId));
         redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
         redis.delete(PhysicalConcurrencyLeaseManager.datasourceDrainKey(dsA));
         redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsDryRun));

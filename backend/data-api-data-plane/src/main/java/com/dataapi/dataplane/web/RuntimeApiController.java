@@ -222,7 +222,8 @@ public class RuntimeApiController {
                         () -> concurrencyLeaseManager.executeBounded(
                                 targetDs.getPhysicalEndpointId(), physicalHardCap, targetDs.getId(), dsBudgetCap,
                                 callerTimeoutMs, maxOriginExecMs,
-                                () -> executeOriginQuery(targetDs, targetVersion, params, allowedDatasets, guardrails, maxOriginExecMs, requestId, physicalHardCap, mysqlTracker),
+                                beforeDispatch -> executeOriginQuery(targetDs, targetVersion, params, allowedDatasets,
+                                        guardrails, maxOriginExecMs, requestId, physicalHardCap, mysqlTracker, beforeDispatch),
                                 () -> triggerOriginCancel(targetDs, requestId, mysqlTracker),
                                 () -> confirmOriginTerminated(targetDs, requestId, mysqlTracker)
                         ));
@@ -325,22 +326,25 @@ public class RuntimeApiController {
                                                     int maxOriginExecMs,
                                                     String requestId,
                                                     int physicalHardCap,
-                                                    MySqlExecutionTracker mysqlTracker) {
+                                                    MySqlExecutionTracker mysqlTracker,
+                                                    Runnable beforeDispatch) {
         if ("MYSQL".equalsIgnoreCase(ds.getType())) {
             var pool = poolManager.getOrCreateMySqlPool(ds, Math.max(2, physicalHardCap));
             if ("WIZARD".equalsIgnoreCase(version.getQueryMode())) {
                 WizardConfig wizard = parseJson(version.getWizardConfig(), WizardConfig.class, new WizardConfig());
-                return mySqlExecutor.executeWizard(pool, wizard, params, allowedDatasets, guardrails, maxOriginExecMs, mysqlTracker);
+                return mySqlExecutor.executeWizard(pool, wizard, params, allowedDatasets,
+                        guardrails, maxOriginExecMs, mysqlTracker, beforeDispatch);
             }
-            return mySqlExecutor.executeTemplate(pool, version.getQueryTemplate(), params, allowedDatasets, guardrails, maxOriginExecMs, mysqlTracker);
+            return mySqlExecutor.executeTemplate(pool, version.getQueryTemplate(), params, allowedDatasets,
+                    guardrails, maxOriginExecMs, mysqlTracker, beforeDispatch);
         } else {
             var esClient = poolManager.getOrCreateEsClient(ds);
             if ("WIZARD".equalsIgnoreCase(version.getQueryMode())) {
                 WizardConfig wizard = parseJson(version.getWizardConfig(), WizardConfig.class, new WizardConfig());
-                return esExecutor.executeWizard(esClient, wizard, params, allowedDatasets, guardrails, requestId);
+                return esExecutor.executeWizard(esClient, wizard, params, allowedDatasets, guardrails, requestId, beforeDispatch);
             }
             return esExecutor.executeTemplate(esClient, version.getDatasetName(), version.getQueryTemplate(),
-                    params, allowedDatasets, guardrails, requestId);
+                    params, allowedDatasets, guardrails, requestId, beforeDispatch);
         }
     }
 

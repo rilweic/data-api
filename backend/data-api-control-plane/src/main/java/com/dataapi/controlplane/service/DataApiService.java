@@ -444,22 +444,24 @@ public class DataApiService {
                 ds.getPhysicalEndpointId(), physicalCap,
                 -ds.getPhysicalEndpointId(), dryRunCap,
                 dryRunMaxTimeoutMs, maxOriginExecMs,
-                () -> {
+                beforeDispatch -> {
                     if ("MYSQL".equalsIgnoreCase(ds.getType())) {
                         var pool = poolManager.getOrCreateMySqlPool(ds, Math.max(2, dryRunCap));
                         if ("WIZARD".equalsIgnoreCase(ver.getQueryMode())) {
                             WizardConfig wizard = fromJson(ver.getWizardConfig(), WizardConfig.class);
-                            return mySqlExecutor.executeWizard(pool, wizard, safeParams, allowed, guardrails, maxOriginExecMs, mysqlTracker);
+                            return mySqlExecutor.executeWizard(pool, wizard, safeParams, allowed,
+                                    guardrails, maxOriginExecMs, mysqlTracker, beforeDispatch);
                         }
-                        return mySqlExecutor.executeTemplate(pool, ver.getQueryTemplate(), safeParams, allowed, guardrails, maxOriginExecMs, mysqlTracker);
+                        return mySqlExecutor.executeTemplate(pool, ver.getQueryTemplate(), safeParams, allowed,
+                                guardrails, maxOriginExecMs, mysqlTracker, beforeDispatch);
                     } else {
                         var esClient = poolManager.getOrCreateEsClient(ds);
                         if ("WIZARD".equalsIgnoreCase(ver.getQueryMode())) {
                             WizardConfig wizard = fromJson(ver.getWizardConfig(), WizardConfig.class);
-                            return esExecutor.executeWizard(esClient, wizard, safeParams, allowed, guardrails, dryRunId);
+                            return esExecutor.executeWizard(esClient, wizard, safeParams, allowed, guardrails, dryRunId, beforeDispatch);
                         }
                         return esExecutor.executeTemplate(esClient, ver.getDatasetName(), ver.getQueryTemplate(),
-                                safeParams, allowed, guardrails, dryRunId);
+                                safeParams, allowed, guardrails, dryRunId, beforeDispatch);
                     }
                 },
                 () -> {

@@ -44,6 +44,17 @@ public class MySqlQueryExecutor {
                                               GuardrailConfig guardrails,
                                               int maxExecutionMs,
                                               MySqlExecutionTracker tracker) {
+        return executeWizard(dataSource, wizard, params, allowedDatasets, guardrails, maxExecutionMs, tracker, () -> {});
+    }
+
+    public QueryExecutionResult executeWizard(DataSource dataSource,
+                                              WizardConfig wizard,
+                                              Map<String, Object> params,
+                                              Set<String> allowedDatasets,
+                                              GuardrailConfig guardrails,
+                                              int maxExecutionMs,
+                                              MySqlExecutionTracker tracker,
+                                              Runnable beforeDispatch) {
         int page = parseIntParam(params.get("page"), 1, 1, Integer.MAX_VALUE);
         int defaultSize = wizard.getDefaultPageSize() != null ? wizard.getDefaultPageSize() : 20;
         int maxPageSize = guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000;
@@ -118,7 +129,7 @@ public class MySqlQueryExecutor {
 
         String finalSql = sql.toString();
         sqlAuditor.auditAndExtractTables(finalSql, allowedDatasets);
-        return runPrepared(dataSource, finalSql, bindValues, page, pageSize, guardrails, maxExecutionMs, tracker);
+        return runPrepared(dataSource, finalSql, bindValues, page, pageSize, guardrails, maxExecutionMs, tracker, beforeDispatch);
     }
 
     public QueryExecutionResult executeTemplate(DataSource dataSource,
@@ -137,6 +148,17 @@ public class MySqlQueryExecutor {
                                                 GuardrailConfig guardrails,
                                                 int maxExecutionMs,
                                                 MySqlExecutionTracker tracker) {
+        return executeTemplate(dataSource, queryTemplate, params, allowedDatasets, guardrails, maxExecutionMs, tracker, () -> {});
+    }
+
+    public QueryExecutionResult executeTemplate(DataSource dataSource,
+                                                String queryTemplate,
+                                                Map<String, Object> params,
+                                                Set<String> allowedDatasets,
+                                                GuardrailConfig guardrails,
+                                                int maxExecutionMs,
+                                                MySqlExecutionTracker tracker,
+                                                Runnable beforeDispatch) {
         sqlAuditor.rejectRawInterpolation(queryTemplate);
 
         int maxPageSize = guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000;
@@ -182,7 +204,7 @@ public class MySqlQueryExecutor {
             bindValues.add(pageSize + 1);
         }
 
-        return runPrepared(dataSource, execSql, bindValues, page, pageSize, guardrails, maxExecutionMs, tracker);
+        return runPrepared(dataSource, execSql, bindValues, page, pageSize, guardrails, maxExecutionMs, tracker, beforeDispatch);
     }
 
     private QueryExecutionResult runPrepared(DataSource dataSource,
@@ -192,7 +214,8 @@ public class MySqlQueryExecutor {
                                              int pageSize,
                                              GuardrailConfig guardrails,
                                              int maxExecutionMs,
-                                             MySqlExecutionTracker tracker) {
+                                             MySqlExecutionTracker tracker,
+                                             Runnable beforeDispatch) {
         long start = System.currentTimeMillis();
         int timeoutMs = Math.min(
                 guardrails.getQueryTimeoutMs() != null ? guardrails.getQueryTimeoutMs() : 10000,
@@ -230,6 +253,7 @@ public class MySqlQueryExecutor {
                 for (int i = 0; i < params.size(); i++) {
                     ps.setObject(i + 1, params.get(i));
                 }
+                beforeDispatch.run();
                 try (ResultSet rs = ps.executeQuery()) {
                     ResultSetMetaData rsmd = rs.getMetaData();
                     int colCount = rsmd.getColumnCount();

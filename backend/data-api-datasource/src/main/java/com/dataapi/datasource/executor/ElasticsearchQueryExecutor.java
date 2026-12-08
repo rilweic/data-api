@@ -45,6 +45,16 @@ public class ElasticsearchQueryExecutor {
                                               Set<String> allowedDatasets,
                                               GuardrailConfig guardrails,
                                               String requestId) {
+        return executeWizard(restClient, wizard, params, allowedDatasets, guardrails, requestId, () -> {});
+    }
+
+    public QueryExecutionResult executeWizard(RestClient restClient,
+                                              WizardConfig wizard,
+                                              Map<String, Object> params,
+                                              Set<String> allowedDatasets,
+                                              GuardrailConfig guardrails,
+                                              String requestId,
+                                              Runnable beforeDispatch) {
         String index = wizard.getDatasetName();
         validateIndexAllowed(index, allowedDatasets);
 
@@ -122,7 +132,7 @@ public class ElasticsearchQueryExecutor {
             }
         }
 
-        return executeRawDsl(restClient, index, root, page, pageSize, cursorMode, guardrails, requestId);
+        return executeRawDsl(restClient, index, root, page, pageSize, cursorMode, guardrails, requestId, beforeDispatch);
     }
 
     public QueryExecutionResult executeTemplate(RestClient restClient,
@@ -132,6 +142,17 @@ public class ElasticsearchQueryExecutor {
                                                 Set<String> allowedDatasets,
                                                 GuardrailConfig guardrails,
                                                 String requestId) {
+        return executeTemplate(restClient, index, dslTemplate, params, allowedDatasets, guardrails, requestId, () -> {});
+    }
+
+    public QueryExecutionResult executeTemplate(RestClient restClient,
+                                                String index,
+                                                String dslTemplate,
+                                                Map<String, Object> params,
+                                                Set<String> allowedDatasets,
+                                                GuardrailConfig guardrails,
+                                                String requestId,
+                                                Runnable beforeDispatch) {
         validateIndexAllowed(index, allowedDatasets);
         String rendered = renderTypedJsonTemplate(dslTemplate, params != null ? params : Map.of());
         JsonNode parsed;
@@ -151,7 +172,7 @@ public class ElasticsearchQueryExecutor {
             throw new BusinessException(ErrorCode.PAGINATION_DEPTH_EXCEEDED, "ES size exceeds limit " + maxPageSize);
         }
         int page = parseInt(params != null ? params.get("page") : null, 1, 1, Integer.MAX_VALUE);
-        return executeRawDsl(restClient, index, dslNode, page, pageSize, dslNode.has("search_after"), guardrails, requestId);
+        return executeRawDsl(restClient, index, dslNode, page, pageSize, dslNode.has("search_after"), guardrails, requestId, beforeDispatch);
     }
 
     public void validateIndexAllowed(String index, Set<String> allowedDatasets) {
@@ -210,7 +231,8 @@ public class ElasticsearchQueryExecutor {
                                                int pageSize,
                                                boolean cursorMode,
                                                GuardrailConfig guardrails,
-                                               String requestId) {
+                                               String requestId,
+                                               Runnable beforeDispatch) {
         long start = System.currentTimeMillis();
         int timeoutMs = guardrails.getQueryTimeoutMs() != null ? guardrails.getQueryTimeoutMs() : 10000;
         try {
@@ -224,6 +246,7 @@ public class ElasticsearchQueryExecutor {
             }
             req.setOptions(opts);
 
+            beforeDispatch.run();
             Response resp = restClient.performRequest(req);
             JsonNode body = objectMapper.readTree(EntityUtils.toString(resp.getEntity(), StandardCharsets.UTF_8));
             if (body.path("timed_out").asBoolean(false)) {
