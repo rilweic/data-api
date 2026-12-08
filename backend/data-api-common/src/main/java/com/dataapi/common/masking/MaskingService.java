@@ -54,38 +54,62 @@ public class MaskingService {
         if (rows == null || rows.isEmpty() || rules == null || rules.isEmpty()) {
             return new MaskingResult(rows == null ? List.of() : rows, List.of());
         }
-        Map<String, MaskingRule> ruleByField = new LinkedHashMap<>();
+        Map<String, MaskingRule> ruleByFieldLower = new LinkedHashMap<>();
+        Map<String, Pattern> regexByFieldLower = new LinkedHashMap<>();
         Map<String, Integer> matchCounts = new LinkedHashMap<>();
         for (MaskingRule rule : rules) {
             if (rule.getField() != null && rule.getStrategy() != null) {
-                ruleByField.put(rule.getField(), rule);
-                matchCounts.put(rule.getField(), 0);
+                String key = rule.getField().toLowerCase(java.util.Locale.ROOT);
+                ruleByFieldLower.putIfAbsent(key, rule);
+                matchCounts.putIfAbsent(rule.getField(), 0);
+                if ("REGEX".equalsIgnoreCase(rule.getStrategy())) {
+                    regexByFieldLower.putIfAbsent(key, compileRegex(rule.getRegexPattern()));
+                }
             }
         }
-        if (ruleByField.isEmpty()) {
+        if (ruleByFieldLower.isEmpty()) {
             return new MaskingResult(rows, List.of());
         }
 
         List<Map<String, Object>> maskedRows = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
             Map<String, Object> copy = new LinkedHashMap<>(row);
-            for (Map.Entry<String, MaskingRule> entry : ruleByField.entrySet()) {
-                String field = entry.getKey();
-                if (copy.containsKey(field) && copy.get(field) != null) {
-                    String raw = String.valueOf(copy.get(field));
-                    copy.put(field, maskValue(raw, entry.getValue()));
-                    matchCounts.compute(field, (k, v) -> v == null ? 1 : v + 1);
+            for (Map.Entry<String, Object> cell : copy.entrySet()) {
+                if (cell.getKey() == null || cell.getValue() == null) {
+                    continue;
                 }
+                String key = cell.getKey().toLowerCase(java.util.Locale.ROOT);
+                MaskingRule rule = ruleByFieldLower.get(key);
+                if (rule == null) {
+                    continue;
+                }
+                String raw = String.valueOf(cell.getValue());
+                if (raw.isEmpty()) {
+                    continue;
+                }
+                String masked;
+                if ("REGEX".equalsIgnoreCase(rule.getStrategy())) {
+                    masked = maskRegex(raw, regexByFieldLower.get(key), rule.getRegexReplacement());
+                } else {
+                    masked = maskValue(raw, rule);
+                }
+                if (masked == null) {
+                    // REGEX rule did not match this value: nothing was masked, so it must not count as a hit.
+                    continue;
+                }
+                cell.setValue(masked);
+                matchCounts.merge(rule.getField(), 1, Integer::sum);
             }
             maskedRows.add(copy);
         }
 
         List<MaskingDiagnostic> diagnostics = new ArrayList<>();
-        for (Map.Entry<String, MaskingRule> entry : ruleByField.entrySet()) {
+        for (Map.Entry<String, Integer> entry : matchCounts.entrySet()) {
+            MaskingRule rule = ruleByFieldLower.get(entry.getKey().toLowerCase(java.util.Locale.ROOT));
             diagnostics.add(MaskingDiagnostic.builder()
                     .field(entry.getKey())
-                    .strategy(entry.getValue().getStrategy())
-                    .matchedRows(matchCounts.getOrDefault(entry.getKey(), 0))
+                    .strategy(rule != null ? rule.getStrategy() : null)
+                    .matchedRows(entry.getValue())
                     .build());
         }
         return new MaskingResult(maskedRows, diagnostics);
@@ -95,7 +119,10 @@ public class MaskingService {
         if (raw == null || raw.isEmpty()) {
             return raw;
         }
-        return switch (rule.getStrategy().toUpperCase()) {
+        String strategy = rule.getStrategy() == null
+                ? ""
+                : rule.getStrategy().toUpperCase(java.util.Locale.ROOT);
+        return switch (strategy) {
             case "MOBILE_PHONE" -> DesensitizedUtil.mobilePhone(raw);
             case "ID_CARD" -> DesensitizedUtil.idCardNum(raw, 4, 4);
             case "EMAIL" -> DesensitizedUtil.email(raw);
@@ -105,13 +132,36 @@ public class MaskingService {
             case "ADDRESS" -> DesensitizedUtil.address(raw, Math.min(8, raw.length() / 2));
             case "FULL_MASK" -> "******";
             case "REGEX" -> {
-                if (rule.getRegexPattern() == null) {
-                    yield "******";
-                }
-                String repl = rule.getRegexReplacement() != null ? rule.getRegexReplacement() : "***";
-                yield Pattern.compile(rule.getRegexPattern()).matcher(raw).replaceAll(repl);
+                String masked = maskRegex(raw, compileRegex(rule.getRegexPattern()), rule.getRegexReplacement());
+                yield masked != null ? masked : raw;
             }
             default -> "******";
         };
+    }
+
+    private static Pattern compileRegex(String pattern) {
+        if (pattern == null || pattern.isBlank()) {
+            return null;
+        }
+        try {
+            return Pattern.compile(pattern);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Returns the masked value, or {@code null} when the regex does not match and nothing was replaced.
+     * An invalid/blank pattern is masked fully so a malformed rule can never leak raw values.
+     */
+    private static String maskRegex(String raw, Pattern pattern, String replacement) {
+        if (pattern == null) {
+            return "******";
+        }
+        java.util.regex.Matcher matcher = pattern.matcher(raw);
+        if (!matcher.find()) {
+            return null;
+        }
+        return matcher.replaceAll(replacement != null ? replacement : "***");
     }
 }

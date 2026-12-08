@@ -89,23 +89,46 @@ public class SubscriptionService {
             throw new BusinessException(ErrorCode.PARAM_INVALID, "Only PUBLISHED API Versions can be subscribed");
         }
         DataApi api = dataApiMapper.selectById(ver.getApiId());
-        Long existing = subscriptionMapper.selectCount(new LambdaQueryWrapper<Subscription>()
-                .eq(Subscription::getAppId, appId).eq(Subscription::getApiVersionId, apiVersionId));
-        if (existing != null && existing > 0) {
+        List<Subscription> existingList = subscriptionMapper.selectList(new LambdaQueryWrapper<Subscription>()
+                .eq(Subscription::getAppId, appId)
+                .eq(Subscription::getApiVersionId, apiVersionId)
+                .orderByDesc(Subscription::getId));
+        Subscription existing = existingList.isEmpty() ? null : existingList.get(0);
+        if (existing != null && !"REVOKED".equals(existing.getStatus())) {
             throw new BusinessException(ErrorCode.PARAM_INVALID,
                     "This Consumer App already has a Subscription for the selected API Version");
         }
 
-        Subscription sub = new Subscription();
-        sub.setAppId(appId);
-        sub.setApiId(ver.getApiId());
-        sub.setApiVersionId(ver.getId());
-        sub.setVersionTag(ver.getVersionTag());
-        sub.setApplyReason(applyReason);
-        sub.setRequestedQps(requestedQps);
-        sub.setRequestedDailyQuota(requestedDailyQuota);
-        sub.setQuotaMode("SOFT");
-        sub.setCreatedBy(operatorId);
+        Subscription sub;
+        if (existing != null) {
+            // A REVOKED subscription may be re-applied: reset it instead of violating uk_sub_app_ver.
+            sub = existing;
+            sub.setApiId(ver.getApiId());
+            sub.setVersionTag(ver.getVersionTag());
+            sub.setApplyReason(applyReason);
+            sub.setRequestedQps(requestedQps);
+            sub.setRequestedDailyQuota(requestedDailyQuota);
+            sub.setQuotaMode("SOFT");
+            sub.setStatus("PENDING");
+            sub.setApprovedQps(null);
+            sub.setApprovedDailyQuota(null);
+            sub.setApprovedMonthlyQuota(null);
+            sub.setApproverId(null);
+            sub.setApprovalComment(null);
+            sub.setApprovedAt(null);
+            sub.setCreatedBy(operatorId);
+        } else {
+            sub = new Subscription();
+            sub.setAppId(appId);
+            sub.setApiId(ver.getApiId());
+            sub.setApiVersionId(ver.getId());
+            sub.setVersionTag(ver.getVersionTag());
+            sub.setApplyReason(applyReason);
+            sub.setRequestedQps(requestedQps);
+            sub.setRequestedDailyQuota(requestedDailyQuota);
+            sub.setQuotaMode("SOFT");
+            sub.setCreatedBy(operatorId);
+        }
 
         if (api != null && "OPEN".equalsIgnoreCase(api.getAccessLevel())) {
             int boundedQps = requestedQps != null ? Math.max(1, Math.min(requestedQps, OPEN_MAX_QPS)) : OPEN_DEFAULT_QPS;
@@ -118,15 +141,37 @@ public class SubscriptionService {
             sub.setApprovedMonthlyQuota(Math.max(boundedDaily, OPEN_DEFAULT_MONTHLY_QUOTA));
             sub.setApprovedAt(LocalDateTime.now());
             sub.setApprovalComment("Auto-approved (OPEN access level)");
-        } else {
-            sub.setStatus("PENDING");
         }
 
-        subscriptionMapper.insert(sub);
+        if (existing == null) {
+            subscriptionMapper.insert(sub);
+        } else {
+            int updated = subscriptionMapper.update(null, new LambdaUpdateWrapper<Subscription>()
+                    .eq(Subscription::getId, existing.getId())
+                    .eq(Subscription::getStatus, "REVOKED")
+                    .set(Subscription::getApiId, sub.getApiId())
+                    .set(Subscription::getVersionTag, sub.getVersionTag())
+                    .set(Subscription::getApplyReason, sub.getApplyReason())
+                    .set(Subscription::getRequestedQps, sub.getRequestedQps())
+                    .set(Subscription::getRequestedDailyQuota, sub.getRequestedDailyQuota())
+                    .set(Subscription::getQuotaMode, sub.getQuotaMode())
+                    .set(Subscription::getStatus, sub.getStatus())
+                    .set(Subscription::getApprovedQps, sub.getApprovedQps())
+                    .set(Subscription::getApprovedDailyQuota, sub.getApprovedDailyQuota())
+                    .set(Subscription::getApprovedMonthlyQuota, sub.getApprovedMonthlyQuota())
+                    .set(Subscription::getApproverId, sub.getApproverId())
+                    .set(Subscription::getApprovalComment, sub.getApprovalComment())
+                    .set(Subscription::getApprovedAt, sub.getApprovedAt())
+                    .set(Subscription::getCreatedBy, operatorId));
+            if (updated != 1) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID,
+                        "Subscription changed concurrently; reload and retry");
+            }
+        }
         if ("APPROVED".equals(sub.getStatus())) {
             syncPublisher.recordAndSchedulePublish("SUBSCRIPTION", sub.getId(), "UPSERT");
         }
-        return sub;
+        return subscriptionMapper.selectById(sub.getId());
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -144,7 +189,10 @@ public class SubscriptionService {
         if (sub == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Subscription not found: " + subscriptionId);
         }
-
+        if ("REVOKED".equals(sub.getStatus())) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "REVOKED subscriptions cannot be approved again; submit a new Subscription");
+        }
         Integer finalQps = resolvePositiveOrExplicitUnlimited("approvedQps", approvedQps, unlimitedQps);
         Long finalDaily = resolvePositiveOrExplicitUnlimited("approvedDailyQuota", approvedDailyQuota, unlimitedDailyQuota);
         Long finalMonthly = resolvePositiveOrExplicitUnlimited("approvedMonthlyQuota", approvedMonthlyQuota, unlimitedMonthlyQuota);
@@ -155,8 +203,9 @@ public class SubscriptionService {
         String mode = (quotaMode != null && "HARD".equalsIgnoreCase(quotaMode)) ? "HARD" : "SOFT";
         LocalDateTime now = LocalDateTime.now();
         // Use explicit LambdaUpdateWrapper so NULL values (explicit unlimited) overwrite prior limits in MySQL!
-        subscriptionMapper.update(null, new LambdaUpdateWrapper<Subscription>()
+        int updated = subscriptionMapper.update(null, new LambdaUpdateWrapper<Subscription>()
                 .eq(Subscription::getId, subscriptionId)
+                .eq(Subscription::getStatus, sub.getStatus())
                 .set(Subscription::getStatus, "APPROVED")
                 .set(Subscription::getQuotaMode, mode)
                 .set(Subscription::getApprovedQps, finalQps)
@@ -165,6 +214,10 @@ public class SubscriptionService {
                 .set(Subscription::getApproverId, approverId)
                 .set(Subscription::getApprovalComment, comment)
                 .set(Subscription::getApprovedAt, now));
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "Subscription status changed concurrently; reload and retry");
+        }
 
         syncPublisher.recordAndSchedulePublish("SUBSCRIPTION", sub.getId(), "UPSERT");
         return subscriptionMapper.selectById(subscriptionId);
@@ -177,11 +230,17 @@ public class SubscriptionService {
         if (!"PENDING".equals(sub.getStatus())) {
             throw new BusinessException(ErrorCode.PARAM_INVALID, "Only PENDING subscriptions can be rejected");
         }
-        sub.setStatus("REJECTED");
-        sub.setApproverId(approverId);
-        sub.setApprovalComment(comment);
-        subscriptionMapper.updateById(sub);
-        return sub;
+        int updated = subscriptionMapper.update(null, new LambdaUpdateWrapper<Subscription>()
+                .eq(Subscription::getId, subscriptionId)
+                .eq(Subscription::getStatus, "PENDING")
+                .set(Subscription::getStatus, "REJECTED")
+                .set(Subscription::getApproverId, approverId)
+                .set(Subscription::getApprovalComment, comment));
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "Subscription status changed concurrently; reload and retry");
+        }
+        return subscriptionMapper.selectById(subscriptionId);
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -190,13 +249,24 @@ public class SubscriptionService {
         if (sub == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Subscription not found: " + subscriptionId);
         }
-        sub.setStatus("REVOKED");
-        sub.setApproverId(operatorId);
-        sub.setApprovalComment(comment);
-        subscriptionMapper.updateById(sub);
+        if ("REVOKED".equals(sub.getStatus()) || "REJECTED".equals(sub.getStatus())) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "Only PENDING or APPROVED subscriptions can be revoked, current status: " + sub.getStatus());
+        }
+        String currentStatus = sub.getStatus();
+        int updated = subscriptionMapper.update(null, new LambdaUpdateWrapper<Subscription>()
+                .eq(Subscription::getId, subscriptionId)
+                .eq(Subscription::getStatus, currentStatus)
+                .set(Subscription::getStatus, "REVOKED")
+                .set(Subscription::getApproverId, operatorId)
+                .set(Subscription::getApprovalComment, comment));
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "Subscription status changed concurrently; reload and retry");
+        }
 
         syncPublisher.recordAndSchedulePublish("SUBSCRIPTION", sub.getId(), "REVOKE");
-        return sub;
+        return subscriptionMapper.selectById(subscriptionId);
     }
 
     private Integer resolvePositiveOrExplicitUnlimited(String field, Integer value, boolean explicitUnlimited) {

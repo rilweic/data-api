@@ -4,6 +4,7 @@ import com.dataapi.common.auth.HmacAuthUtil;
 import com.dataapi.common.error.BusinessException;
 import com.dataapi.common.error.DatasourceConnectivityException;
 import com.dataapi.common.error.ErrorCode;
+import com.dataapi.common.masking.MaskingRuleValidator;
 import com.dataapi.common.masking.MaskingService;
 import com.dataapi.common.masking.MaskingService.MaskingResult;
 import com.dataapi.common.masking.MaskingService.MaskingRule;
@@ -249,6 +250,11 @@ public class RuntimeApiController {
             queryLatencyMs = execResult.getQueryLatencyMs();
             List<MaskingRule> maskingRules = parseMaskingRules(version.getMaskingRules());
             MaskingResult masked = maskingService.apply(execResult.getRows(), maskingRules);
+            // A REGEX rule legitimately matches nothing for some rows; only flag rules whose field is
+            // absent from the result columns entirely, which usually means the template/schema drifted.
+            if (!MaskingRuleValidator.findMissingFields(execResult.getColumns(), maskingRules).isEmpty()) {
+                metricsRecorder.recordMaskingMiss(version.getId());
+            }
             rowCount = masked.getRows().size();
             ApiResponse<List<Map<String, Object>>> response = ApiResponse.ok(requestId, masked.getRows(), execResult.getPageMeta());
 

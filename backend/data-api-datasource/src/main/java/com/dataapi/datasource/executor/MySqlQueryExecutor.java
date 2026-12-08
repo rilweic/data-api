@@ -5,6 +5,7 @@ import com.dataapi.common.error.ErrorCode;
 import com.dataapi.common.model.PageMeta;
 import com.dataapi.datasource.model.DatasourceModels.*;
 import com.dataapi.datasource.security.SqlSecurityAuditor;
+import com.dataapi.datasource.security.SqlTemplateGuard;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.mapping.ParameterMapping;
@@ -60,7 +61,7 @@ public class MySqlQueryExecutor {
         int maxPageSize = guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000;
         int maxOffset = guardrails.getMaxOffset() != null ? guardrails.getMaxOffset() : 10000;
         int pageSize = parseIntParam(params.get("pageSize"), defaultSize, 1, maxPageSize);
-        int offset = (page - 1) * pageSize;
+        long offset = (long) (page - 1) * pageSize;
         if (offset + pageSize > maxOffset) {
             throw new BusinessException(ErrorCode.PAGINATION_DEPTH_EXCEEDED,
                     "Offset pagination depth (" + (offset + pageSize) + ") exceeds limit " + maxOffset);
@@ -163,9 +164,11 @@ public class MySqlQueryExecutor {
 
         int maxPageSize = guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000;
         int maxOffset = guardrails.getMaxOffset() != null ? guardrails.getMaxOffset() : 10000;
+        SqlTemplateGuard.validate(queryTemplate);
+
         int page = parseIntParam(params.get("page"), 1, 1, Integer.MAX_VALUE);
         int pageSize = parseIntParam(params.get("pageSize"), 20, 1, maxPageSize);
-        int offset = (page - 1) * pageSize;
+        long offset = (long) (page - 1) * pageSize;
         if (offset + pageSize > maxOffset) {
             throw new BusinessException(ErrorCode.PAGINATION_DEPTH_EXCEEDED,
                     "Offset pagination depth (" + (offset + pageSize) + ") exceeds limit " + maxOffset);
@@ -196,7 +199,7 @@ public class MySqlQueryExecutor {
         }
         // Wrap with outer safety LIMIT + OFFSET when template didn't specify LIMIT
         String execSql;
-        if (renderedSql.toLowerCase(Locale.ROOT).contains(" limit ")) {
+        if (sqlAuditor.hasTopLevelLimitOrOffset(renderedSql)) {
             execSql = renderedSql;
         } else {
             execSql = "SELECT * FROM (" + renderedSql + ") _t LIMIT ?, ?";
@@ -257,11 +260,15 @@ public class MySqlQueryExecutor {
                 try (ResultSet rs = ps.executeQuery()) {
                     ResultSetMetaData rsmd = rs.getMetaData();
                     int colCount = rsmd.getColumnCount();
+                    List<String> columns = new ArrayList<>(colCount);
+                    for (int c = 1; c <= colCount; c++) {
+                        columns.add(rsmd.getColumnLabel(c));
+                    }
                     List<Map<String, Object>> rows = new ArrayList<>();
                     while (rs.next()) {
                         Map<String, Object> row = new LinkedHashMap<>(colCount);
                         for (int c = 1; c <= colCount; c++) {
-                            row.put(rsmd.getColumnLabel(c), rs.getObject(c));
+                            row.put(columns.get(c - 1), rs.getObject(c));
                         }
                         rows.add(row);
                     }
@@ -273,6 +280,7 @@ public class MySqlQueryExecutor {
                     completedNormally = true;
                     return QueryExecutionResult.builder()
                             .rows(rows)
+                            .columns(columns)
                             .renderedQuery(sql)
                             .queryLatencyMs(latency)
                             .pageMeta(PageMeta.builder()

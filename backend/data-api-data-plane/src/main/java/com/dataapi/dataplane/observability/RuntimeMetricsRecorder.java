@@ -49,6 +49,11 @@ public class RuntimeMetricsRecorder {
         }
     }
 
+    public void recordMaskingMiss(Long apiVersionId) {
+        meterRegistry.counter("dataapi_masking_unmatched_total",
+                "version", String.valueOf(apiVersionId)).increment();
+    }
+
     private void incrementMinuteBucket(String key, int httpStatus, long totalLatencyMs) {
         redisTemplate.opsForHash().increment(key, "total", 1L);
         redisTemplate.opsForHash().increment(key, "latency_sum_ms", Math.max(0L, totalLatencyMs));

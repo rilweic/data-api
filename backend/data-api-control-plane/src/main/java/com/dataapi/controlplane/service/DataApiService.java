@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.dataapi.common.error.BusinessException;
 import com.dataapi.common.error.ErrorCode;
+import com.dataapi.common.masking.MaskingRuleValidator;
 import com.dataapi.common.masking.MaskingService;
 import com.dataapi.common.masking.MaskingService.MaskingDiagnostic;
 import com.dataapi.common.masking.MaskingService.MaskingResult;
@@ -16,6 +17,7 @@ import com.dataapi.datasource.executor.MySqlQueryExecutor;
 import com.dataapi.datasource.model.DatasourceModels.*;
 import com.dataapi.datasource.pool.DatasourcePoolManager;
 import com.dataapi.datasource.security.SqlSecurityAuditor;
+import com.dataapi.datasource.security.SqlTemplateGuard;
 import com.dataapi.domain.entity.ApiCategory;
 import com.dataapi.domain.entity.ApiVersion;
 import com.dataapi.domain.entity.DataApi;
@@ -158,8 +160,8 @@ public class DataApiService {
         api.setName(name);
         api.setDescription(description);
         api.setCategory(normalizedCategory);
-        api.setHttpMethod(httpMethod.toUpperCase(Locale.ROOT));
-        api.setApiPath(apiPath.startsWith("/") ? apiPath : "/" + apiPath);
+        api.setHttpMethod(normalizeHttpMethod(httpMethod));
+        api.setApiPath(normalizeApiPath(apiPath));
         api.setAccessLevel(accessLevel != null ? accessLevel : "RESTRICTED");
         api.setDriftStatus("NORMAL");
         api.setCreatedBy(operatorId);
@@ -183,8 +185,8 @@ public class DataApiService {
                         "Route identity (httpMethod, apiPath) is frozen after first publish");
             }
         } else {
-            if (httpMethod != null) api.setHttpMethod(httpMethod.toUpperCase(Locale.ROOT));
-            if (apiPath != null) api.setApiPath(apiPath.startsWith("/") ? apiPath : "/" + apiPath);
+            if (httpMethod != null) api.setHttpMethod(normalizeHttpMethod(httpMethod));
+            if (apiPath != null) api.setApiPath(normalizeApiPath(apiPath));
         }
         if (name != null) api.setName(name);
         if (description != null) api.setDescription(description);
@@ -242,20 +244,28 @@ public class DataApiService {
                                          String paramSchemaJson, String responseSchemaJson, String guardrailConfigJson,
                                          String cacheConfigJson, String maskingRulesJson, Long operatorId) {
         DataApi api = requireApi(apiId);
-        parseMaskingRules(maskingRulesJson);
+        validateVersionTag(versionTag);
+        Long duplicateTag = apiVersionMapper.selectCount(new LambdaQueryWrapper<ApiVersion>()
+                .eq(ApiVersion::getApiId, apiId)
+                .eq(ApiVersion::getVersionTag, versionTag.trim()));
+        if (duplicateTag != null && duplicateTag > 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "versionTag 已存在: " + versionTag.trim());
+        }
+        String normalizedMode = normalizeQueryMode(queryMode);
+        List<MaskingRule> normalizedMaskingRules = parseMaskingRules(maskingRulesJson);
         validateJson(paramSchemaJson, "param_schema");
         validateJson(responseSchemaJson, "response_schema");
         DatasourceEntity ds = requireDatasource(datasourceId);
         requireSameWorkspace(api, ds);
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
-        Set<String> referenced = extractAndValidateDatasets(ds.getType(), queryMode, datasetName, queryTemplate, allowed);
+        Set<String> referenced = extractAndValidateDatasets(ds.getType(), normalizedMode, datasetName, queryTemplate, allowed);
 
         ApiVersion ver = new ApiVersion();
         ver.setApiId(apiId);
         ver.setDatasourceId(datasourceId);
-        ver.setVersionTag(versionTag);
+        ver.setVersionTag(versionTag.trim());
         ver.setStatus("DRAFT");
-        ver.setQueryMode(queryMode.toUpperCase(Locale.ROOT));
+        ver.setQueryMode(normalizedMode);
         ver.setDatasetName(datasetName);
         ver.setReferencedDatasets(toJson(new ArrayList<>(referenced)));
         ver.setWizardConfig(wizardConfigJson);
@@ -265,7 +275,7 @@ public class DataApiService {
         ver.setGuardrailConfig(guardrailConfigJson != null ? guardrailConfigJson : toJson(new GuardrailConfig()));
         ver.setCacheConfig(cacheConfigJson != null ? cacheConfigJson : toJson(new CacheConfig()));
         ver.setCacheEpoch(1L);
-        ver.setMaskingRules(maskingRulesJson);
+        ver.setMaskingRules(maskingRulesJson != null ? toJson(normalizedMaskingRules) : null);
         ver.setCreatedBy(operatorId);
         apiVersionMapper.insert(ver);
         return ver;
@@ -282,16 +292,25 @@ public class DataApiService {
             throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION, "Only DRAFT versions can be edited");
         }
         DataApi api = requireApi(ver.getApiId());
+        validateVersionTag(versionTag);
+        Long duplicateTag = apiVersionMapper.selectCount(new LambdaQueryWrapper<ApiVersion>()
+                .eq(ApiVersion::getApiId, ver.getApiId())
+                .eq(ApiVersion::getVersionTag, versionTag.trim())
+                .ne(ApiVersion::getId, ver.getId()));
+        if (duplicateTag != null && duplicateTag > 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "versionTag 已存在: " + versionTag.trim());
+        }
+        String normalizedMode = normalizeQueryMode(queryMode);
         DatasourceEntity ds = requireDatasource(datasourceId);
         requireSameWorkspace(api, ds);
-        parseMaskingRules(maskingRulesJson);
+        List<MaskingRule> normalizedMaskingRules = parseMaskingRules(maskingRulesJson);
         validateJson(paramSchemaJson, "param_schema");
         validateJson(responseSchemaJson, "response_schema");
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
-        Set<String> referenced = extractAndValidateDatasets(ds.getType(), queryMode, datasetName, queryTemplate, allowed);
+        Set<String> referenced = extractAndValidateDatasets(ds.getType(), normalizedMode, datasetName, queryTemplate, allowed);
         ver.setDatasourceId(datasourceId);
-        ver.setVersionTag(versionTag);
-        ver.setQueryMode(queryMode.toUpperCase(Locale.ROOT));
+        ver.setVersionTag(versionTag.trim());
+        ver.setQueryMode(normalizedMode);
         ver.setDatasetName(datasetName);
         ver.setReferencedDatasets(toJson(new ArrayList<>(referenced)));
         ver.setWizardConfig(wizardConfigJson);
@@ -300,7 +319,7 @@ public class DataApiService {
         ver.setResponseSchema(responseSchemaJson);
         ver.setGuardrailConfig(guardrailConfigJson != null ? guardrailConfigJson : toJson(new GuardrailConfig()));
         ver.setCacheConfig(cacheConfigJson != null ? cacheConfigJson : toJson(new CacheConfig()));
-        ver.setMaskingRules(maskingRulesJson);
+        ver.setMaskingRules(maskingRulesJson != null ? toJson(normalizedMaskingRules) : null);
         int updated = apiVersionMapper.update(null, new LambdaUpdateWrapper<ApiVersion>()
                 .eq(ApiVersion::getId, versionId)
                 .eq(ApiVersion::getStatus, "DRAFT")
@@ -381,6 +400,7 @@ public class DataApiService {
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
         Set<String> referenced = extractAndValidateDatasets(ds.getType(), ver.getQueryMode(),
                 ver.getDatasetName(), ver.getQueryTemplate(), allowed);
+        MaskingRuleValidator.validate(parseMaskingRules(ver.getMaskingRules()));
 
         ver.setReferencedDatasets(toJson(new ArrayList<>(referenced)));
         ver.setStatus("PUBLISHED");
@@ -416,6 +436,10 @@ public class DataApiService {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "API Version not found: " + versionId);
         }
         DatasourceEntity ds = requireDatasource(ver.getDatasourceId());
+        if (ds.getStatus() != null && !"ENABLED".equalsIgnoreCase(ds.getStatus())) {
+            throw new BusinessException(ErrorCode.DATASOURCE_UNAVAILABLE,
+                    "Datasource is not enabled: " + ds.getStatus());
+        }
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
 
         GuardrailConfig guardrails = fromJson(ver.getGuardrailConfig(), GuardrailConfig.class);
@@ -428,9 +452,19 @@ public class DataApiService {
 
         Map<String, Object> safeParams = new HashMap<>(params != null ? params : Map.of());
         paramSchemaValidator.validateAndApplyDefaults(ver.getParamSchema(), safeParams);
-        safeParams.put("pageSize", Math.min(
-                safeParams.get("pageSize") != null ? Integer.parseInt(String.valueOf(safeParams.get("pageSize"))) : 20,
-                dryRunMaxRows));
+        Object rawPageSize = safeParams.get("pageSize");
+        int requestedPageSize = 20;
+        if (rawPageSize != null) {
+            try {
+                requestedPageSize = Integer.parseInt(String.valueOf(rawPageSize));
+            } catch (NumberFormatException e) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID, "Invalid pageSize: " + rawPageSize);
+            }
+            if (requestedPageSize < 1) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID, "pageSize must be >= 1");
+            }
+        }
+        safeParams.put("pageSize", Math.min(requestedPageSize, dryRunMaxRows));
 
         PhysicalEndpoint pe = physicalEndpointMapper.selectById(ds.getPhysicalEndpointId());
         int physicalCap = pe != null && pe.getMaxClusterConcurrent() != null ? pe.getMaxClusterConcurrent() : 40;
@@ -481,6 +515,13 @@ public class DataApiService {
                 });
 
         List<MaskingRule> rules = parseMaskingRules(ver.getMaskingRules());
+        if (execResult.getColumns() != null && !execResult.getColumns().isEmpty()) {
+            List<String> missing = MaskingRuleValidator.findMissingFields(execResult.getColumns(), rules);
+            if (!missing.isEmpty()) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID,
+                        "Masking Rule 字段未出现在查询结果中，拒绝返回可能未脱敏的数据: " + missing);
+            }
+        }
         MaskingResult masked = maskingService.apply(execResult.getRows(), rules);
         return DryRunResponse.builder()
                 .rows(masked.getRows())
@@ -500,9 +541,11 @@ public class DataApiService {
                 return refs;
             } else {
                 sqlAuditor.rejectRawInterpolation(queryTemplate);
-                // Strip dynamic XML tags (<if>, <foreach>, <where>) for static table extraction check
-                String staticSql = queryTemplate.replaceAll("<[^>]+>", " ").replaceAll("#\\{[^}]+}", "?");
-                return sqlAuditor.auditAndExtractTables(staticSql, allowedDatasets);
+                Set<String> referenced = new LinkedHashSet<>();
+                for (String staticSql : SqlTemplateGuard.toStaticSqlVariants(queryTemplate)) {
+                    referenced.addAll(sqlAuditor.auditAndExtractTables(staticSql, allowedDatasets));
+                }
+                return referenced;
             }
         } else {
             esExecutor.validateIndexAllowed(datasetName, allowedDatasets);
@@ -570,11 +613,73 @@ public class DataApiService {
         if (json == null || json.isBlank()) {
             return List.of();
         }
+        List<MaskingRule> rules;
         try {
-            return objectMapper.readValue(json, new TypeReference<>() {});
+            rules = objectMapper.readValue(json, new TypeReference<>() {});
         } catch (Exception e) {
             throw new BusinessException(ErrorCode.PARAM_INVALID,
                     "Invalid masking_rules definition: " + e.getMessage());
         }
+        if (rules == null) {
+            // Historical rows may store the JSON literal "null" to mean "no masking rules".
+            return List.of();
+        }
+        MaskingRuleValidator.validate(rules);
+        for (MaskingRule rule : rules) {
+            rule.setField(rule.getField().trim());
+            rule.setStrategy(rule.getStrategy().trim().toUpperCase(Locale.ROOT));
+        }
+        return rules;
+    }
+
+    private String normalizeHttpMethod(String httpMethod) {
+        if (httpMethod == null || httpMethod.isBlank()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "HTTP method 不能为空");
+        }
+        String normalized = httpMethod.trim().toUpperCase(Locale.ROOT);
+        if (!"GET".equals(normalized) && !"POST".equals(normalized)) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "只支持 GET / POST Data API，当前为: " + httpMethod);
+        }
+        return normalized;
+    }
+
+    private String normalizeApiPath(String apiPath) {
+        if (apiPath == null || apiPath.isBlank()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "API path 不能为空");
+        }
+        String path = apiPath.trim();
+        if (!path.startsWith("/")) {
+            path = "/" + path;
+        }
+        if (path.length() > 200 || path.contains("..") || path.contains("//")
+                || !path.matches("^/[A-Za-z0-9][A-Za-z0-9/_.-]*$")) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "API path 只能包含字母、数字、/、_、-、. 且不能包含 .. 或 //: " + apiPath);
+        }
+        return path;
+    }
+
+    private void validateVersionTag(String versionTag) {
+        if (versionTag == null || versionTag.isBlank()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "versionTag 不能为空");
+        }
+        if (versionTag.trim().length() > 32
+                || !versionTag.trim().matches("^[A-Za-z0-9][A-Za-z0-9._-]*$")) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "versionTag 必须以字母或数字开头，仅包含字母、数字、.、_、-，且不超过 32 字符");
+        }
+    }
+
+    private String normalizeQueryMode(String queryMode) {
+        if (queryMode == null || queryMode.isBlank()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "queryMode 不能为空");
+        }
+        String normalized = queryMode.trim().toUpperCase(Locale.ROOT);
+        if (!"WIZARD".equals(normalized) && !"TEMPLATE".equals(normalized)) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    "queryMode 只支持 WIZARD / TEMPLATE: " + queryMode);
+        }
+        return normalized;
     }
 }

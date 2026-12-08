@@ -7,14 +7,14 @@
 ## 核心特性
 
 - **控制面与数据面物理拆分**：`data-api-control-plane` 负责配置、审批、调试与监控；无状态 `data-api-data-plane` 负责高并发只读查询与流量治理，支持独立水平扩容。
-- **MySQL & Elasticsearch 双模式查询**：支持单表/索引可视化向导与参数化原生查询模板（MyBatis `XMLLanguageDriver` 动态 SQL / 结构化 ES Query DSL），低层 `RestClient` 同时兼容 ES 7.x 与 8.x。
+- **MySQL & Elasticsearch 双模式查询**：支持单表/索引可视化向导与参数化原生查询模板（MyBatis `XMLLanguageDriver` 动态 SQL / 结构化 ES Query DSL，模板标签与 `test` / `collection` 表达式经白名单校验，禁止 OGNL 静态调用、`<bind>`、`<sql>` / `<include>` 与 `${}`），低层 `RestClient` 同时兼容 ES 7.x 与 8.x。
 - **纵深安全防线**：
   - 一期严格只读边界，`JSqlParser` AST 审计拦截 DML/DDL、跨库前缀、危险函数与 `${}` 直拼；ES 递归拦截 `script`/`painless`。
   - `Datasource` 数据范围冻结（发布引用后禁止切库与扩大 `allowed_datasets` 白名单），收紧白名单即刻触发缓存前拦截与 L1/L2/陈旧缓存 Epoch 失效。
-  - 字段级 `Masking Rule` 脱敏，控制面 Dry-Run 强制零明文回显（仅返回脱敏结果与脱敏诊断信息）并计入物理库子并发预算。
+  - 字段级 `Masking Rule` 脱敏，控制面 Dry-Run 强制零明文回显（仅返回脱敏结果与脱敏诊断信息）并计入物理库子并发预算；规则在草稿/发布时校验字段、策略与正则可编译性，Dry-Run 若规则未命中任何结果列会拒绝返回。
 - **M2M 版本级授权与实时吊销**：
   - `Subscription` 严格绑定到具体 `API Version`，新版本不自动继承旧授权；支持 `OPEN` 自动审批与 `RESTRICTED` 人工审批。
-  - 同一套 `App Credential`（AES-256-GCM 加密存储，支持最多 2 组无感轮换）同时支持 **OAuth2 Client Credentials（含 `credId` 的短期 Bearer JWT）** 与 **HMAC-SHA256 请求签名（600s 完整防重放窗口，原子 `SET ... NX EXAT`）**。
+  - 同一套 `App Credential`（AES-256-GCM 加密存储，支持最多 2 组无感轮换）同时支持 **OAuth2 Client Credentials（含 `credId` 的短期 Bearer JWT）** 与 **HMAC-SHA256 请求签名（600s 完整防重放窗口，原子 `SET ... NX EXAT`）**；`strictReplayCheck` 默认开启，Redis 故障时拒绝请求而不是退化为单节点 nonce 缓存。
 - **精细化流量治理与容错**：
   - **五层分布式 QPS 限流**：`Physical Endpoint -> Datasource -> Data API -> Consumer App -> Subscription`（Redis+Lua 令牌桶，Redis 故障自动降级本地 `Bucket4j`）。
   - **Redis Cluster 同槽 `{subId}` 原子日+月配额**：先全层 QPS 校验再原子预占，5xx / `STATIC_JSON` / `STALE_CACHE` 降级按 `requestId` 幂等退还，`429` 绝不误扣配额。
@@ -246,6 +246,8 @@ CONTROL_PLANE_PORT=8080 DATA_PLANE_PORT=8081 ./bin/start-all.sh
 ## Data API 调用示例
 
 统一路由格式：`{GET|POST} /api/{workspaceCode}/{versionTag}/{apiPath}`
+
+`versionTag` 仅允许字母、数字、`.`、`_`、`-`（1–32 字符，字母或数字开头）；`apiPath` 必须以 `/` 开头，只允许字母、数字、`/`、`_`、`-`、`.`，且拒绝 `..` 与 `//`；`httpMethod` 仅支持 `GET` / `POST`。
 
 ### 方式一：OAuth2 Client Credentials（Bearer JWT）
 

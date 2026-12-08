@@ -5,6 +5,7 @@ import com.dataapi.domain.entity.*;
 import com.dataapi.domain.mapper.*;
 import com.dataapi.domain.sync.MetadataSyncEvent;
 import com.dataapi.domain.sync.RuntimeSnapshot;
+import com.dataapi.governance.resilience.OrthogonalResilienceManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -49,6 +50,7 @@ public class ContiguousWatermarkSyncManager {
     private final RateLimitPolicyMapper rateLimitPolicyMapper;
     private final CircuitBreakerPolicyMapper circuitBreakerPolicyMapper;
     private final DatasourcePoolManager poolManager;
+    private final OrthogonalResilienceManager resilienceManager;
     private final ApplicationEventPublisher eventPublisher;
     private final ObjectMapper objectMapper;
 
@@ -255,6 +257,7 @@ public class ContiguousWatermarkSyncManager {
                 }
                 // Narrowing whitelist / datasource change immediately invalidates L1 cache
                 l1ResponseCache.invalidateAll();
+                resilienceManager.invalidate("DATASOURCE", targetId);
                 builder.datasourcesById(Collections.unmodifiableMap(map));
             }
             case "API_VERSION" -> {
@@ -298,6 +301,8 @@ public class ContiguousWatermarkSyncManager {
                 Subscription sub = subscriptionMapper.selectById(targetId);
                 if (sub != null) {
                     subs.put(RuntimeSnapshot.subscriptionKey(sub.getAppId(), sub.getApiVersionId()), sub);
+                } else {
+                    subs.values().removeIf(s -> targetId.equals(s.getId()));
                 }
                 builder.subscriptionsByAppAndVersion(Collections.unmodifiableMap(subs));
             }
@@ -307,6 +312,8 @@ public class ContiguousWatermarkSyncManager {
                 if (rl != null) {
                     String k = RuntimeSnapshot.policyKey(rl.getTargetType(), rl.getTargetId());
                     if (Integer.valueOf(1).equals(rl.getEnabled())) rls.put(k, rl); else rls.remove(k);
+                } else {
+                    rls.values().removeIf(p -> targetId.equals(p.getId()));
                 }
                 builder.rateLimitPolicies(Collections.unmodifiableMap(rls));
             }
@@ -317,6 +324,9 @@ public class ContiguousWatermarkSyncManager {
                     String k = RuntimeSnapshot.policyKey(cb.getTargetType(), cb.getTargetId());
                     // Keep enabled=0 rows in snapshot so OrthogonalResilienceManager treats them as explicitly disabled!
                     cbs.put(k, cb);
+                    resilienceManager.invalidate(cb.getTargetType(), cb.getTargetId());
+                } else {
+                    cbs.values().removeIf(p -> targetId.equals(p.getId()));
                 }
                 builder.circuitBreakerPolicies(Collections.unmodifiableMap(cbs));
             }

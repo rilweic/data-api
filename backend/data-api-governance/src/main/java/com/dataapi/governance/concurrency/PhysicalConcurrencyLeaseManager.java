@@ -484,7 +484,12 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
                                 Runnable onTimeoutCancel,
                                 BooleanSupplier confirmOriginTerminated) {
         long safeMaxOriginMs = Math.max(1000L, maxOriginExecutionMs);
-        maxExecMsByEndpoint.put(physicalEndpointId, safeMaxOriginMs);
+        // A shorter request must not shrink the drain window of a longer in-flight query.
+        maxExecMsByEndpoint.merge(physicalEndpointId, safeMaxOriginMs, Math::max);
+        // Admission and the pre-dispatch revalidation must arm the drain gate for the longest query this
+        // node has admitted for the endpoint, not just for the current (possibly shorter) request.
+        long drainDurationMs = Math.max(safeMaxOriginMs,
+                maxExecMsByEndpoint.getOrDefault(physicalEndpointId, safeMaxOriginMs));
         checkLocalDrainQuarantine(physicalEndpointId);
 
         if (simulatedRedisOutage.get()) {
@@ -500,11 +505,11 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
         String dsDrainKey = datasourceDrainKey(datasourceId);
 
         // 1. Atomic Physical Endpoint admission (epoch continuity + shared drain + hard cap in ONE Lua execution!)
-        String acquiredEpoch = requirePhysicalLease(physicalEndpointId, physicalHardCap, token, safeMaxOriginMs, "");
+        String acquiredEpoch = requirePhysicalLease(physicalEndpointId, physicalHardCap, token, drainDurationMs, "");
 
         try {
             int effectiveDsCap = Math.min(physicalHardCap, Math.max(1, datasourceBudgetCap));
-            acquireDatasourceLeaseOrThrow(dsSlotKey, dsDrainKey, effectiveDsCap, token, safeMaxOriginMs, "Datasource " + datasourceId);
+            acquireDatasourceLeaseOrThrow(dsSlotKey, dsDrainKey, effectiveDsCap, token, drainDurationMs, "Datasource " + datasourceId);
         } catch (RuntimeException e) {
             releaseSilently(peSlotKey, token);
             throw e;
@@ -517,7 +522,7 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
             try {
                 long nowMs = System.currentTimeMillis();
                 long newExp = nowMs + defaultLeaseTtlMs;
-                long keyTtlSec = Math.max(86400L, (safeMaxOriginMs / 1000L) * 4 + 60L);
+                long keyTtlSec = Math.max(86400L, (drainDurationMs / 1000L) * 4 + 60L);
                 Long peRenewed = redisTemplate.execute(renewPeScript,
                         List.of(peSlotKey, peEpochKey, peTopologyKey),
                         String.valueOf(nowMs), String.valueOf(newExp), token, String.valueOf(keyTtlSec), acquiredEpoch);
@@ -527,7 +532,7 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
                 if (Long.valueOf(0L).equals(peRenewed) || Long.valueOf(0L).equals(dsRenewed)) {
                     log.warn("Lease token={} expired or epoch disappeared in Redis while worker is active on peId={}; arming shared drain",
                             token, physicalEndpointId);
-                    publishSharedDrainQuarantine(physicalEndpointId, safeMaxOriginMs);
+                    publishSharedDrainQuarantine(physicalEndpointId, drainDurationMs);
                 }
             } catch (Exception ex) {
                 log.debug("Lease watchdog renewal failed for token={}: {}", token, ex.getMessage());
@@ -543,7 +548,7 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
             boolean normalCompletion = false;
             try {
                 T result = originWork.apply(() -> {
-                    requirePhysicalLease(physicalEndpointId, physicalHardCap, token, safeMaxOriginMs, acquiredEpoch);
+                    requirePhysicalLease(physicalEndpointId, physicalHardCap, token, drainDurationMs, acquiredEpoch);
                     if (callerTimedOut.get() || Thread.currentThread().isInterrupted()) {
                         throw new BusinessException(ErrorCode.QUERY_TIMEOUT, "Caller stopped waiting before origin dispatch");
                     }
@@ -561,8 +566,8 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
                     }
                     if (!confirmed) {
                         log.warn("Origin termination UNCONFIRMED for peId={} token={}; retaining lease & arming shared drain for {}ms",
-                                physicalEndpointId, token, safeMaxOriginMs);
-                        publishSharedDrainQuarantine(physicalEndpointId, safeMaxOriginMs);
+                                physicalEndpointId, token, drainDurationMs);
+                        publishSharedDrainQuarantine(physicalEndpointId, drainDurationMs);
                     }
                 }
                 watchdog.cancel(false);
@@ -590,7 +595,7 @@ public class PhysicalConcurrencyLeaseManager implements Closeable {
                         onTimeoutCancel.run();
                     } catch (Exception ex) {
                         log.warn("Origin cancel hook failed for peId={}; arming shared drain quarantine", physicalEndpointId, ex);
-                        publishSharedDrainQuarantine(physicalEndpointId, safeMaxOriginMs);
+                        publishSharedDrainQuarantine(physicalEndpointId, drainDurationMs);
                     }
                 });
             }

@@ -58,7 +58,7 @@ public final class DatasourceModels {
         @Builder.Default
         private Integer queryTimeoutMs = 10000;
         @Builder.Default
-        private Boolean strictReplayCheck = false;
+        private Boolean strictReplayCheck = true;
     }
 
     @Data
@@ -114,6 +114,7 @@ public final class DatasourceModels {
     @AllArgsConstructor
     public static class QueryExecutionResult {
         private List<Map<String, Object>> rows;
+        private List<String> columns;
         private PageMeta pageMeta;
         private String renderedQuery;
         private long queryLatencyMs;

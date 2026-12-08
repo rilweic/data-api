@@ -286,6 +286,7 @@ pnpm --dir frontend --filter @data-api/console preview
 10. **连续同步水位**：`metadata_change_log.version` 由事务内行锁分配，不能改成会留下回滚空洞的普通 AUTO_INCREMENT；数据面不能跳号应用事件，只有完成有序应用后才续租和 Ready。
 11. **敏感数据保护**：Datasource 密码和 App Credential secret 使用 AES-256-GCM；Dry-Run 必须经过完整 Masking，不能返回原始明文。日志和异常中不得泄露密码、AppSecret、JWT、签名、AES 主密钥或完整敏感行数据。
 12. **鉴权最终在后端**：菜单隐藏和 Vue Router guard 只是体验层；所有 Console / Portal / Data Plane 入口必须保留服务端 scope、RBAC、Workspace 和资源归属校验。
+13. **模板动态 SQL 白名单**：MyBatis 模板只允许只读标签（`if` / `choose` / `where` / `trim` / `foreach`），`test` / `collection` 表达式必须经过 `SqlTemplateGuard` 校验；禁止 `@` 静态调用、`new`、`<bind>`、`<sql>` / `<include>`、`${}` 和非白名单方法。校验必须覆盖 XML 解析后的文本节点与属性值（实体编码不能绕过），发布期审计使用同一套静态渲染逻辑并覆盖 `<choose>` 的全部分支，不要退回正则删标签。
 
 ## 9. 打包与部署
 

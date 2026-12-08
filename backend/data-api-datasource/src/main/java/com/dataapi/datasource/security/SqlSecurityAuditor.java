@@ -50,7 +50,7 @@ public class SqlSecurityAuditor {
         if (sql == null || sql.isBlank()) {
             throw new BusinessException(ErrorCode.SQL_SECURITY_VIOLATION, "SQL must not be blank");
         }
-        if (INTO_OUTFILE_PATTERN.matcher(sql).find()) {
+        if (INTO_OUTFILE_PATTERN.matcher(stripComments(sql)).find()) {
             throw new BusinessException(ErrorCode.SQL_SECURITY_VIOLATION, "INTO OUTFILE/DUMPFILE is forbidden");
         }
 
@@ -112,6 +112,23 @@ public class SqlSecurityAuditor {
         return referencedTables;
     }
 
+    /**
+     * True when the statement already carries a top-level LIMIT or OFFSET clause.
+     * Used to avoid wrapping an already paginated template in a second outer LIMIT.
+     */
+    public boolean hasTopLevelLimitOrOffset(String sql) {
+        try {
+            Statement stmt = CCJSqlParserUtil.parse(sql);
+            if (stmt instanceof Select select) {
+                return select.getLimit() != null || select.getOffset() != null;
+            }
+            return false;
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.SQL_SECURITY_VIOLATION,
+                    "Failed to parse SQL AST: " + e.getMessage(), e);
+        }
+    }
+
     public void validateDatasetWhitelist(Set<String> referencedDatasets, Set<String> allowedDatasets) {
         if (allowedDatasets == null || allowedDatasets.isEmpty()) {
             throw new BusinessException(ErrorCode.DATASET_NOT_ALLOWED,
@@ -131,5 +148,61 @@ public class SqlSecurityAuditor {
 
     public static String stripQuotes(String identifier) {
         return identifier.replace("`", "").replace("\"", "").trim();
+    }
+
+    /**
+     * Removes SQL comments before keyword checks so {@code INTO/**\/OUTFILE} and line-comment
+     * variants cannot bypass the regular expression. String literals and quoted identifiers are
+     * preserved verbatim, so a {@code '#'} or {@code '--'} inside a value cannot hide a following clause.
+     */
+    static String stripComments(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        char quote = 0;
+        int i = 0;
+        while (i < sql.length()) {
+            char c = sql.charAt(i);
+            if (quote != 0) {
+                out.append(c);
+                if (c == '\\' && i + 1 < sql.length()) {
+                    out.append(sql.charAt(++i));
+                } else if (c == quote) {
+                    if (i + 1 < sql.length() && sql.charAt(i + 1) == quote) {
+                        out.append(sql.charAt(++i));
+                    } else {
+                        quote = 0;
+                    }
+                }
+                i++;
+                continue;
+            }
+            if (c == '\'' || c == '"' || c == '`') {
+                quote = c;
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < sql.length() && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                i = end < 0 ? sql.length() : end + 2;
+                out.append(' ');
+                continue;
+            }
+            if (c == '-' && i + 1 < sql.length() && sql.charAt(i + 1) == '-'
+                    && (i + 2 >= sql.length() || Character.isWhitespace(sql.charAt(i + 2)))) {
+                int newline = sql.indexOf('\n', i + 2);
+                i = newline < 0 ? sql.length() : newline;
+                out.append(' ');
+                continue;
+            }
+            if (c == '#') {
+                int newline = sql.indexOf('\n', i + 1);
+                i = newline < 0 ? sql.length() : newline;
+                out.append(' ');
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
     }
 }

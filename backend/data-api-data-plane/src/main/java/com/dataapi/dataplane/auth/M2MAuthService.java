@@ -117,6 +117,10 @@ public class M2MAuthService {
             verifyCredentialActive(cred);
             ConsumerApp app = snapshot.getConsumerAppsById().get(verified.getAppId());
             verifyAppActive(app);
+            if (cred.getAppId() == null || !cred.getAppId().equals(app.getId())) {
+                throw new BusinessException(ErrorCode.AUTH_TOKEN_INVALID,
+                        "JWT appId does not match the credential owner");
+            }
             appId = app.getId();
             credId = cred.getId();
             appKey = cred.getAppKey();

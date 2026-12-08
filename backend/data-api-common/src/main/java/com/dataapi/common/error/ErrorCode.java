@@ -23,6 +23,7 @@ public enum ErrorCode {
     AUTH_REQUIRED("AUTH_REQUIRED", HttpStatus.UNAUTHORIZED, "Authentication required"),
     AUTH_SIGNATURE_INVALID("AUTH_SIGNATURE_INVALID", HttpStatus.UNAUTHORIZED, "Invalid HMAC signature"),
     AUTH_TOKEN_EXPIRED("AUTH_TOKEN_EXPIRED", HttpStatus.UNAUTHORIZED, "Bearer token expired or invalid"),
+    AUTH_TOKEN_INVALID("AUTH_TOKEN_INVALID", HttpStatus.UNAUTHORIZED, "Bearer token is invalid"),
     AUTH_CREDENTIAL_REVOKED("AUTH_CREDENTIAL_REVOKED", HttpStatus.UNAUTHORIZED, "App credential revoked or expired"),
     AUTH_REPLAY_DETECTED("AUTH_REPLAY_DETECTED", HttpStatus.UNAUTHORIZED, "Replay attack detected"),
 

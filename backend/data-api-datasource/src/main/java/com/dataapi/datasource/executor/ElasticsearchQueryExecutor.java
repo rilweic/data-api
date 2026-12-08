@@ -77,12 +77,12 @@ public class ElasticsearchQueryExecutor {
                 throw new BusinessException(ErrorCode.PARAM_INVALID, "Invalid ES search_after cursor token");
             }
         } else {
-            int from = (page - 1) * pageSize;
+            long from = (long) (page - 1) * pageSize;
             if (from + pageSize > maxOffset) {
                 throw new BusinessException(ErrorCode.PAGINATION_DEPTH_EXCEEDED,
                         "Elasticsearch deep pagination (from + size = " + (from + pageSize) + ") exceeds limit " + maxOffset);
             }
-            root.put("from", from);
+            root.put("from", (int) from);
         }
 
         if (wizard.getSelectFields() != null && !wizard.getSelectFields().isEmpty()) {
@@ -280,8 +280,13 @@ public class ElasticsearchQueryExecutor {
             }
 
             long latency = System.currentTimeMillis() - start;
+            java.util.LinkedHashSet<String> columns = new java.util.LinkedHashSet<>();
+            for (Map<String, Object> row : rows) {
+                columns.addAll(row.keySet());
+            }
             return QueryExecutionResult.builder()
                     .rows(rows)
+                    .columns(new ArrayList<>(columns))
                     .renderedQuery(dslJson)
                     .queryLatencyMs(latency)
                     .pageMeta(PageMeta.builder()
@@ -338,8 +343,8 @@ public class ElasticsearchQueryExecutor {
                 }
                 auditDslNode(entry.getValue(), guardrails);
             }
-            int from = node.path("from").asInt(0);
-            int size = node.path("size").asInt(20);
+            long from = node.path("from").asLong(0);
+            long size = node.path("size").asLong(20);
             int maxOffset = guardrails.getMaxOffset() != null ? guardrails.getMaxOffset() : 10000;
             if (from + size > maxOffset) {
                 throw new BusinessException(ErrorCode.PAGINATION_DEPTH_EXCEEDED,

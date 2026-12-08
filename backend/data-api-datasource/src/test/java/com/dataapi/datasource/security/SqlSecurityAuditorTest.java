@@ -61,4 +61,32 @@ class SqlSecurityAuditorTest {
                 .extracting(e -> ((BusinessException) e).getErrorCode())
                 .isEqualTo(ErrorCode.SQL_SECURITY_VIOLATION);
     }
+
+    @Test
+    void rejectsIntoOutfileVariants() {
+        for (String sql : new String[]{
+                "SELECT * FROM orders INTO OUTFILE '/tmp/x'",
+                "SELECT * FROM orders INTO/**/OUTFILE '/tmp/x'",
+                "SELECT * FROM orders INTO\nOUTFILE '/tmp/x'",
+                "SELECT * FROM orders INTO /* hidden */ DUMPFILE '/tmp/x'",
+                "SELECT '#' AS marker FROM orders INTO OUTFILE '/tmp/x'",
+                "SELECT '--' AS marker FROM orders INTO OUTFILE '/tmp/x'"}) {
+            assertThatThrownBy(() -> auditor.auditAndExtractTables(sql, Set.of("orders")))
+                    .as(sql)
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.SQL_SECURITY_VIOLATION);
+        }
+    }
+
+    @Test
+    void detectsOnlyTopLevelLimitOrOffset() {
+        assertThat(auditor.hasTopLevelLimitOrOffset("SELECT * FROM orders LIMIT 10")).isTrue();
+        assertThat(auditor.hasTopLevelLimitOrOffset("SELECT * FROM orders LIMIT 2 OFFSET 5")).isTrue();
+
+        assertThat(auditor.hasTopLevelLimitOrOffset(
+                "SELECT * FROM (SELECT * FROM orders LIMIT 5) t")).isFalse();
+        assertThat(auditor.hasTopLevelLimitOrOffset(
+                "SELECT * FROM orders WHERE note = ' limit '")).isFalse();
+    }
 }

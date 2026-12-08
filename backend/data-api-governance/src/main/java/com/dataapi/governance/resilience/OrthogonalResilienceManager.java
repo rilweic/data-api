@@ -168,6 +168,6 @@ public class OrthogonalResilienceManager {
         if (p == null) return "default";
         return p.getSlidingWindowType() + "|" + p.getSlidingWindowSize() + "|" + p.getMinimumNumberOfCalls()
                 + "|" + p.getFailureRateThreshold() + "|" + p.getSlowCallRateThreshold() + "|" + p.getSlowCallDurationMs()
-                + "|" + p.getWaitDurationInOpenMs() + "|" + p.getPermittedCallsInHalfOpen();
+                + "|" + p.getWaitDurationInOpenMs() + "|" + p.getPermittedCallsInHalfOpen() + "|" + p.getEnabled();
     }
 }

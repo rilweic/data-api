@@ -72,7 +72,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | 运行时与框架 | **Java 17 + Spring Boot 3.4.x + Spring MVC** | 企业级稳定基线，与 JDBC/Resilience4j 无缝契合 |
 | 元数据 ORM 与迁移 | **MyBatis-Plus + Flyway** | 平台元数据库 CRUD 与版本化表结构迁移 |
-| 动态 SQL 模板引擎 | **Orange (`io.github.freakchick:orange`)** / MyBatis `XMLLanguageDriver` | 支持 `<if>`, `<foreach>`, `#{}` 动态 SQL 解析与预编译参数提取 |
+| 动态 SQL 模板引擎 | **MyBatis `XMLLanguageDriver` + `SqlTemplateGuard` 白名单校验** | 仅允许 `<if>` / `<choose>` / `<where>` / `<trim>` / `<foreach>` 等只读标签（不允许 `<sql>` / `<include>`，独立 MyBatis 无法解析）；解析后校验 `test` / `collection` 表达式子集与解码后的文本、属性值，拒绝 `@`、`new`、`<bind>`、`${}` 与非白名单方法调用；发布审计枚举 `<choose>` 全部分支，阻断 OGNL 执行与审计遗漏 |
 | SQL 安全审计与表白名单 | **JSqlParser** | AST 级校验单条 `SELECT`、提取全部物理表名核对白名单、拦截危险函数与跨库访问、注入安全 `LIMIT` |
 | MySQL 连接池 | **HikariCP**（独立池 + 物理实例级并发硬顶约束） | 独立连接/查询超时、平滑重建与延迟回收 |
 | ES 接入客户端 | **Elasticsearch Low-Level `RestClient`** | 直接执行原生 JSON DSL、读取 Mapping 与执行 `_tasks` 取消/确认，兼容 ES 7.10+ 与 8.x |
@@ -182,7 +182,7 @@ erDiagram
   - `status` (`DRAFT` / `PUBLISHED` / `DEPRECATED` / `OFFLINE`)
   - `query_mode` (`WIZARD` / `TEMPLATE`), `dataset_name`, `referenced_datasets` (`JSON`：发布时通过 AST/DSL 静态解析提取的全部涉及表/索引清单，供缓存前快速权限校验)
   - `wizard_config` (`JSON`), `query_template` (`TEXT`), `param_schema` (`JSON`), `response_schema` (`JSON`)
-  - `guardrail_config` (`JSON`：`maxPageSize` 默认 1000、`maxOffset` 默认 10000、`enableCursor`、`queryTimeoutMs`、`strictReplayCheck` 默认 `false`)
+  - `guardrail_config` (`JSON`：`maxPageSize` 默认 1000、`maxOffset` 默认 10000、`enableCursor`、`queryTimeoutMs`、`strictReplayCheck` 默认 `true`，Redis 故障时 HMAC nonce 校验 fail-closed 返回 503)
   - `cache_config` (`JSON`：`enabled`, `l1Enabled`, `l1TtlSeconds`, `l2TtlSeconds`, `staleTtlSeconds`, `cacheHitCountsQuota` 默认 `true`, `staleCacheCountsQuota` 默认 `false`)
   - `cache_epoch` (`BIGINT`：手动清缓存或版本状态/规则变更时递增)
   - `masking_rules` (`JSON`), `published_at`, `published_by`
