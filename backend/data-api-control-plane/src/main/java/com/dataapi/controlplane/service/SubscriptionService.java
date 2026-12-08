@@ -1,6 +1,7 @@
 package com.dataapi.controlplane.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.dataapi.common.error.BusinessException;
 import com.dataapi.common.error.ErrorCode;
 import com.dataapi.controlplane.sync.TransactionalSyncPublisher;
@@ -18,14 +19,21 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Manages version-scoped Subscriptions bound strictly to (app_id, api_version_id).
- * Never implicitly grants access to future API Versions.
+ * Strictly validates positive lower bounds (> 0) for QPS and Quotas; "unlimited" requires explicit admin opt-in.
  */
 @Service
 @RequiredArgsConstructor
 public class SubscriptionService {
+
+    private static final int OPEN_DEFAULT_QPS = 10;
+    private static final int OPEN_MAX_QPS = 20;
+    private static final long OPEN_DEFAULT_DAILY_QUOTA = 5000L;
+    private static final long OPEN_MAX_DAILY_QUOTA = 10000L;
+    private static final long OPEN_DEFAULT_MONTHLY_QUOTA = 100000L;
 
     private final SubscriptionMapper subscriptionMapper;
     private final ConsumerAppMapper consumerAppMapper;
@@ -34,7 +42,23 @@ public class SubscriptionService {
     private final TransactionalSyncPublisher syncPublisher;
 
     public List<Subscription> listAll(String status) {
+        return listForWorkspaces(null, status);
+    }
+
+    public List<Subscription> listForWorkspaces(Set<Long> allowedWorkspaceIds, String status) {
         LambdaQueryWrapper<Subscription> qw = new LambdaQueryWrapper<Subscription>().orderByDesc(Subscription::getId);
+        if (allowedWorkspaceIds != null) {
+            if (allowedWorkspaceIds.isEmpty()) {
+                return List.of();
+            }
+            List<Long> apiIds = dataApiMapper.selectList(
+                            new LambdaQueryWrapper<DataApi>().in(DataApi::getWorkspaceId, allowedWorkspaceIds))
+                    .stream().map(DataApi::getId).toList();
+            if (apiIds.isEmpty()) {
+                return List.of();
+            }
+            qw.in(Subscription::getApiId, apiIds);
+        }
         if (status != null && !status.isBlank()) {
             qw.eq(Subscription::getStatus, status);
         }
@@ -50,6 +74,12 @@ public class SubscriptionService {
     @Transactional(rollbackFor = Exception.class)
     public Subscription apply(Long appId, Long apiVersionId, String applyReason,
                               Integer requestedQps, Long requestedDailyQuota, Long operatorId) {
+        if (requestedQps != null && requestedQps <= 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "requestedQps must be > 0");
+        }
+        if (requestedDailyQuota != null && requestedDailyQuota <= 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "requestedDailyQuota must be > 0");
+        }
         ConsumerApp app = consumerAppMapper.selectById(appId);
         if (app == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Consumer App not found: " + appId);
@@ -72,9 +102,14 @@ public class SubscriptionService {
         sub.setCreatedBy(operatorId);
 
         if (api != null && "OPEN".equalsIgnoreCase(api.getAccessLevel())) {
+            int boundedQps = requestedQps != null ? Math.max(1, Math.min(requestedQps, OPEN_MAX_QPS)) : OPEN_DEFAULT_QPS;
+            long boundedDaily = requestedDailyQuota != null
+                    ? Math.max(1L, Math.min(requestedDailyQuota, OPEN_MAX_DAILY_QUOTA))
+                    : OPEN_DEFAULT_DAILY_QUOTA;
             sub.setStatus("APPROVED");
-            sub.setApprovedQps(requestedQps != null ? Math.min(requestedQps, 20) : 10);
-            sub.setApprovedDailyQuota(requestedDailyQuota != null ? Math.min(requestedDailyQuota, 10000L) : 5000L);
+            sub.setApprovedQps(boundedQps);
+            sub.setApprovedDailyQuota(boundedDaily);
+            sub.setApprovedMonthlyQuota(Math.max(boundedDaily, OPEN_DEFAULT_MONTHLY_QUOTA));
             sub.setApprovedAt(LocalDateTime.now());
             sub.setApprovalComment("Auto-approved (OPEN access level)");
         } else {
@@ -93,6 +128,9 @@ public class SubscriptionService {
                                 Integer approvedQps,
                                 Long approvedDailyQuota,
                                 Long approvedMonthlyQuota,
+                                boolean unlimitedQps,
+                                boolean unlimitedDailyQuota,
+                                boolean unlimitedMonthlyQuota,
                                 String quotaMode,
                                 String comment,
                                 Long approverId) {
@@ -100,19 +138,30 @@ public class SubscriptionService {
         if (sub == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Subscription not found: " + subscriptionId);
         }
+
+        Integer finalQps = resolvePositiveOrExplicitUnlimited("approvedQps", approvedQps, unlimitedQps);
+        Long finalDaily = resolvePositiveOrExplicitUnlimited("approvedDailyQuota", approvedDailyQuota, unlimitedDailyQuota);
+        Long finalMonthly = resolvePositiveOrExplicitUnlimited("approvedMonthlyQuota", approvedMonthlyQuota, unlimitedMonthlyQuota);
+        if (finalDaily != null && finalMonthly != null && finalMonthly < finalDaily) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "approvedMonthlyQuota must be >= approvedDailyQuota");
+        }
+
         String mode = (quotaMode != null && "HARD".equalsIgnoreCase(quotaMode)) ? "HARD" : "SOFT";
-        sub.setStatus("APPROVED");
-        sub.setQuotaMode(mode);
-        sub.setApprovedQps(approvedQps);
-        sub.setApprovedDailyQuota(approvedDailyQuota);
-        sub.setApprovedMonthlyQuota(approvedMonthlyQuota);
-        sub.setApproverId(approverId);
-        sub.setApprovalComment(comment);
-        sub.setApprovedAt(LocalDateTime.now());
-        subscriptionMapper.updateById(sub);
+        LocalDateTime now = LocalDateTime.now();
+        // Use explicit LambdaUpdateWrapper so NULL values (explicit unlimited) overwrite prior limits in MySQL!
+        subscriptionMapper.update(null, new LambdaUpdateWrapper<Subscription>()
+                .eq(Subscription::getId, subscriptionId)
+                .set(Subscription::getStatus, "APPROVED")
+                .set(Subscription::getQuotaMode, mode)
+                .set(Subscription::getApprovedQps, finalQps)
+                .set(Subscription::getApprovedDailyQuota, finalDaily)
+                .set(Subscription::getApprovedMonthlyQuota, finalMonthly)
+                .set(Subscription::getApproverId, approverId)
+                .set(Subscription::getApprovalComment, comment)
+                .set(Subscription::getApprovedAt, now));
 
         syncPublisher.recordAndSchedulePublish("SUBSCRIPTION", sub.getId(), "UPSERT");
-        return sub;
+        return subscriptionMapper.selectById(subscriptionId);
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -128,5 +177,27 @@ public class SubscriptionService {
 
         syncPublisher.recordAndSchedulePublish("SUBSCRIPTION", sub.getId(), "REVOKE");
         return sub;
+    }
+
+    private Integer resolvePositiveOrExplicitUnlimited(String field, Integer value, boolean explicitUnlimited) {
+        if (explicitUnlimited) {
+            return null;
+        }
+        if (value == null || value <= 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    field + " must be > 0 (or explicitly set unlimited flag)");
+        }
+        return value;
+    }
+
+    private Long resolvePositiveOrExplicitUnlimited(String field, Long value, boolean explicitUnlimited) {
+        if (explicitUnlimited) {
+            return null;
+        }
+        if (value == null || value <= 0) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID,
+                    field + " must be > 0 (or explicitly set unlimited flag)");
+        }
+        return value;
     }
 }

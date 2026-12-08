@@ -13,6 +13,7 @@ import com.dataapi.domain.entity.DatasourceEntity;
 import com.dataapi.domain.entity.MetadataChangeLog;
 import com.dataapi.domain.mapper.MetadataChangeLogMapper;
 import com.dataapi.domain.mapper.MetadataSyncSequenceMapper;
+import com.dataapi.governance.concurrency.PhysicalConcurrencyLeaseManager;
 import org.apache.http.HttpHost;
 import org.apache.http.entity.ContentType;
 import org.apache.http.nio.entity.NStringEntity;
@@ -57,6 +58,9 @@ class M1ControlPlaneIntegrationTest {
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private PhysicalConcurrencyLeaseManager concurrencyLeaseManager;
 
     @Test
     void transactionalSequenceHasNoGapsOnRollbackAndConcurrentCommits() throws Exception {
@@ -104,10 +108,11 @@ class M1ControlPlaneIntegrationTest {
     void mysqlAndEsPublishMaskedDryRunAndDatasourceScopeFreeze() throws Exception {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
 
-        // Seed sample MySQL business table in data_api_platform for M1 verification
-        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS demo_orders (" +
+        // Seed isolated MySQL business table for Control Plane M1 verification (isolated from Data Plane tests)
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS demo_orders_cp_test (" +
                 "id BIGINT PRIMARY KEY, order_no VARCHAR(64), customer_mobile VARCHAR(32), amount DECIMAL(10,2), status VARCHAR(16))");
-        jdbcTemplate.update("REPLACE INTO demo_orders (id, order_no, customer_mobile, amount, status) VALUES (1, 'ORD-001', '13812345678', 299.50, 'PAID')");
+        jdbcTemplate.execute("TRUNCATE TABLE demo_orders_cp_test");
+        jdbcTemplate.update("INSERT INTO demo_orders_cp_test (id, order_no, customer_mobile, amount, status) VALUES (1, 'ORD-001', '13812345678', 299.50, 'PAID')");
 
         // Seed sample Elasticsearch index (ES 7.13.2 compatible)
         try (RestClient es = RestClient.builder(new HttpHost("127.0.0.1", 9200, "http")).build()) {
@@ -118,12 +123,12 @@ class M1ControlPlaneIntegrationTest {
             es.performRequest(putDoc);
         }
 
-        // 1. Register MySQL Datasource with strict whitelist ["demo_orders"]
+        // 1. Register MySQL Datasource with strict whitelist ["demo_orders_cp_test"]
         DatasourceEntity mysqlDs = datasourceService.create(
                 1L, "mysql_demo_" + suffix, "MySQL Demo", "MYSQL",
                 EndpointConfig.builder().host("127.0.0.1").port(13306).database("data_api_platform").build(),
                 "root", "root",
-                List.of("demo_orders"),
+                List.of("demo_orders_cp_test"),
                 new BudgetConfig(20, 5000, 10000),
                 1L);
 
@@ -133,15 +138,17 @@ class M1ControlPlaneIntegrationTest {
                 "GET", "/orders/mysql-" + suffix, "RESTRICTED", 1L);
 
         ApiVersion mysqlV1 = dataApiService.createDraftVersion(
-                mysqlApi.getId(), mysqlDs.getId(), "v1", "TEMPLATE", "demo_orders",
+                mysqlApi.getId(), mysqlDs.getId(), "v1", "TEMPLATE", "demo_orders_cp_test",
                 null,
-                "SELECT id, order_no, customer_mobile, amount, status FROM demo_orders WHERE 1=1 <if test=\"status != null\">AND status = #{status}</if>",
+                "SELECT id, order_no, customer_mobile, amount, status FROM demo_orders_cp_test WHERE 1=1 <if test=\"status != null\">AND status = #{status}</if>",
                 null, null,
                 "{\"enabled\":true,\"l1Enabled\":true,\"l1TtlSeconds\":30,\"l2TtlSeconds\":60,\"staleTtlSeconds\":300,\"cacheHitCountsQuota\":true,\"staleCacheCountsQuota\":false}",
                 "[{\"field\":\"customer_mobile\",\"strategy\":\"MOBILE_PHONE\"}]",
                 1L);
 
         // 3. Dry-Run returns masked mobile + diagnostics (ZERO raw PII!)
+        concurrencyLeaseManager.seedFreshEndpointEpochIfAbsent(mysqlDs.getPhysicalEndpointId());
+        concurrencyLeaseManager.clearSharedDrainIfDrained(mysqlDs.getPhysicalEndpointId());
         DataApiService.DryRunResponse mysqlDryRun = dataApiService.dryRun(mysqlV1.getId(), Map.of("status", "PAID"));
         assertThat(mysqlDryRun.getRows()).hasSize(1);
         assertThat(mysqlDryRun.getRows().get(0).get("customer_mobile")).isEqualTo("138****5678");
@@ -169,7 +176,7 @@ class M1ControlPlaneIntegrationTest {
 
         assertThatThrownBy(() -> datasourceService.update(
                 mysqlDs.getId(), null, null, null, null,
-                List.of("demo_orders", "sys_user"), null))
+                List.of("demo_orders_cp_test", "sys_user"), null))
                 .isInstanceOf(BusinessException.class)
                 .extracting(e -> ((BusinessException) e).getErrorCode())
                 .isEqualTo(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION);
@@ -200,6 +207,8 @@ class M1ControlPlaneIntegrationTest {
                 "[{\"field\":\"customer_mobile\",\"strategy\":\"MOBILE_PHONE\"}]",
                 1L);
 
+        concurrencyLeaseManager.seedFreshEndpointEpochIfAbsent(esDs.getPhysicalEndpointId());
+        concurrencyLeaseManager.clearSharedDrainIfDrained(esDs.getPhysicalEndpointId());
         DataApiService.DryRunResponse esDryRun = dataApiService.dryRun(esV1.getId(), Map.of("status", "PAID"));
         assertThat(esDryRun.getRows()).hasSize(1);
         assertThat(esDryRun.getRows().get(0).get("customer_mobile")).isEqualTo("139****4321");

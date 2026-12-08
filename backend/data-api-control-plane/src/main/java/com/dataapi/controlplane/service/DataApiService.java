@@ -9,6 +9,7 @@ import com.dataapi.common.masking.MaskingService.MaskingResult;
 import com.dataapi.common.masking.MaskingService.MaskingRule;
 import com.dataapi.controlplane.sync.TransactionalSyncPublisher;
 import com.dataapi.datasource.executor.ElasticsearchQueryExecutor;
+import com.dataapi.datasource.executor.MySqlExecutionTracker;
 import com.dataapi.datasource.executor.MySqlQueryExecutor;
 import com.dataapi.datasource.model.DatasourceModels.*;
 import com.dataapi.datasource.pool.DatasourcePoolManager;
@@ -157,7 +158,11 @@ public class DataApiService {
         if (!"DRAFT".equals(ver.getStatus())) {
             throw new BusinessException(ErrorCode.IMMUTABLE_CONTRACT_VIOLATION, "Only DRAFT versions can be published");
         }
-        DatasourceEntity ds = requireDatasource(ver.getDatasourceId());
+        // Lock the Datasource row FOR UPDATE so concurrent Datasource updates cannot race with first publish
+        DatasourceEntity ds = datasourceMapper.selectByIdForUpdate(ver.getDatasourceId());
+        if (ds == null) {
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Datasource not found: " + ver.getDatasourceId());
+        }
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
         Set<String> referenced = extractAndValidateDatasets(ds.getType(), ver.getQueryMode(),
                 ver.getDatasetName(), ver.getQueryTemplate(), allowed);
@@ -205,7 +210,9 @@ public class DataApiService {
         PhysicalEndpoint pe = physicalEndpointMapper.selectById(ds.getPhysicalEndpointId());
         int physicalCap = pe != null && pe.getMaxClusterConcurrent() != null ? pe.getMaxClusterConcurrent() : 40;
         int dryRunCap = pe != null && pe.getDryRunMaxConcurrent() != null ? pe.getDryRunMaxConcurrent() : 4;
-        // Count Dry-Run inside the Physical Endpoint's global concurrency budget AND enforce the dedicated Dry-Run sub-cap
+        String dryRunId = "dryrun-" + UUID.randomUUID();
+        MySqlExecutionTracker mysqlTracker = new MySqlExecutionTracker(dryRunId);
+        // Count Dry-Run inside the Physical Endpoint's global concurrency budget AND enforce real origin cancel+confirm!
         QueryExecutionResult execResult = concurrencyLeaseManager.executeBounded(
                 ds.getPhysicalEndpointId(), physicalCap,
                 -ds.getPhysicalEndpointId(), dryRunCap,
@@ -215,20 +222,34 @@ public class DataApiService {
                         var pool = poolManager.getOrCreateMySqlPool(ds, Math.max(2, dryRunCap));
                         if ("WIZARD".equalsIgnoreCase(ver.getQueryMode())) {
                             WizardConfig wizard = fromJson(ver.getWizardConfig(), WizardConfig.class);
-                            return mySqlExecutor.executeWizard(pool, wizard, safeParams, allowed, guardrails, dryRunMaxTimeoutMs);
+                            return mySqlExecutor.executeWizard(pool, wizard, safeParams, allowed, guardrails, dryRunMaxTimeoutMs, mysqlTracker);
                         }
-                        return mySqlExecutor.executeTemplate(pool, ver.getQueryTemplate(), safeParams, allowed, guardrails, dryRunMaxTimeoutMs);
+                        return mySqlExecutor.executeTemplate(pool, ver.getQueryTemplate(), safeParams, allowed, guardrails, dryRunMaxTimeoutMs, mysqlTracker);
                     } else {
                         var esClient = poolManager.getOrCreateEsClient(ds);
                         if ("WIZARD".equalsIgnoreCase(ver.getQueryMode())) {
                             WizardConfig wizard = fromJson(ver.getWizardConfig(), WizardConfig.class);
-                            return esExecutor.executeWizard(esClient, wizard, safeParams, allowed, guardrails, "dryrun-" + UUID.randomUUID());
+                            return esExecutor.executeWizard(esClient, wizard, safeParams, allowed, guardrails, dryRunId);
                         }
                         return esExecutor.executeTemplate(esClient, ver.getDatasetName(), ver.getQueryTemplate(),
-                                safeParams, allowed, guardrails, "dryrun-" + UUID.randomUUID());
+                                safeParams, allowed, guardrails, dryRunId);
                     }
                 },
-                null);
+                () -> {
+                    if ("MYSQL".equalsIgnoreCase(ds.getType())) {
+                        mysqlTracker.cancelOnOrigin();
+                    } else {
+                        var esClient = poolManager.getOrCreateEsClient(ds);
+                        esExecutor.cancelAndConfirmByOpaqueId(esClient, dryRunId);
+                    }
+                },
+                () -> {
+                    if ("MYSQL".equalsIgnoreCase(ds.getType())) {
+                        return mysqlTracker.confirmOriginTerminated();
+                    }
+                    var esClient = poolManager.getOrCreateEsClient(ds);
+                    return esExecutor.cancelAndConfirmByOpaqueId(esClient, dryRunId);
+                });
 
         List<MaskingRule> rules = parseMaskingRules(ver.getMaskingRules());
         MaskingResult masked = maskingService.apply(execResult.getRows(), rules);

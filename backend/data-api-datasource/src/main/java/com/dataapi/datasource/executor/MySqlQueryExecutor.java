@@ -34,6 +34,16 @@ public class MySqlQueryExecutor {
                                               Set<String> allowedDatasets,
                                               GuardrailConfig guardrails,
                                               int maxExecutionMs) {
+        return executeWizard(dataSource, wizard, params, allowedDatasets, guardrails, maxExecutionMs, null);
+    }
+
+    public QueryExecutionResult executeWizard(DataSource dataSource,
+                                              WizardConfig wizard,
+                                              Map<String, Object> params,
+                                              Set<String> allowedDatasets,
+                                              GuardrailConfig guardrails,
+                                              int maxExecutionMs,
+                                              MySqlExecutionTracker tracker) {
         int page = parseIntParam(params.get("page"), 1, 1, Integer.MAX_VALUE);
         int defaultSize = wizard.getDefaultPageSize() != null ? wizard.getDefaultPageSize() : 20;
         int maxPageSize = guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000;
@@ -108,7 +118,7 @@ public class MySqlQueryExecutor {
 
         String finalSql = sql.toString();
         sqlAuditor.auditAndExtractTables(finalSql, allowedDatasets);
-        return runPrepared(dataSource, finalSql, bindValues, page, pageSize, guardrails, maxExecutionMs);
+        return runPrepared(dataSource, finalSql, bindValues, page, pageSize, guardrails, maxExecutionMs, tracker);
     }
 
     public QueryExecutionResult executeTemplate(DataSource dataSource,
@@ -117,6 +127,16 @@ public class MySqlQueryExecutor {
                                                 Set<String> allowedDatasets,
                                                 GuardrailConfig guardrails,
                                                 int maxExecutionMs) {
+        return executeTemplate(dataSource, queryTemplate, params, allowedDatasets, guardrails, maxExecutionMs, null);
+    }
+
+    public QueryExecutionResult executeTemplate(DataSource dataSource,
+                                                String queryTemplate,
+                                                Map<String, Object> params,
+                                                Set<String> allowedDatasets,
+                                                GuardrailConfig guardrails,
+                                                int maxExecutionMs,
+                                                MySqlExecutionTracker tracker) {
         sqlAuditor.rejectRawInterpolation(queryTemplate);
 
         int maxPageSize = guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000;
@@ -152,12 +172,17 @@ public class MySqlQueryExecutor {
                 bindValues.add(metaObject.getValue(prop));
             }
         }
-        // Wrap with outer safety LIMIT if template didn't specify one
-        String execSql = renderedSql.toLowerCase(Locale.ROOT).contains(" limit ")
-                ? renderedSql
-                : "SELECT * FROM (" + renderedSql + ") _t LIMIT " + (maxPageSize + 1);
+        // Wrap with outer safety LIMIT + OFFSET when template didn't specify LIMIT
+        String execSql;
+        if (renderedSql.toLowerCase(Locale.ROOT).contains(" limit ")) {
+            execSql = renderedSql;
+        } else {
+            execSql = "SELECT * FROM (" + renderedSql + ") _t LIMIT ?, ?";
+            bindValues.add(offset);
+            bindValues.add(pageSize + 1);
+        }
 
-        return runPrepared(dataSource, execSql, bindValues, page, pageSize, guardrails, maxExecutionMs);
+        return runPrepared(dataSource, execSql, bindValues, page, pageSize, guardrails, maxExecutionMs, tracker);
     }
 
     private QueryExecutionResult runPrepared(DataSource dataSource,
@@ -166,15 +191,28 @@ public class MySqlQueryExecutor {
                                              int page,
                                              int pageSize,
                                              GuardrailConfig guardrails,
-                                             int maxExecutionMs) {
+                                             int maxExecutionMs,
+                                             MySqlExecutionTracker tracker) {
         long start = System.currentTimeMillis();
         int timeoutMs = Math.min(
                 guardrails.getQueryTimeoutMs() != null ? guardrails.getQueryTimeoutMs() : 10000,
                 maxExecutionMs > 0 ? maxExecutionMs : 30000);
         int timeoutSec = Math.max(1, (int) Math.ceil(timeoutMs / 1000.0));
         int maxRows = (guardrails.getMaxPageSize() != null ? guardrails.getMaxPageSize() : 1000) + 1;
+        String taggedSql = tracker != null ? tracker.tagSql(sql) : sql;
 
         try (Connection conn = dataSource.getConnection()) {
+            long connectionId = -1L;
+            if (tracker != null) {
+                try (Statement idStmt = conn.createStatement();
+                     ResultSet idRs = idStmt.executeQuery("SELECT CONNECTION_ID()")) {
+                    if (idRs.next()) {
+                        connectionId = idRs.getLong(1);
+                    }
+                } catch (SQLException ignored) {
+                    log.debug("Failed to read MySQL CONNECTION_ID()");
+                }
+            }
             // Apply server-side MySQL MAX_EXECUTION_TIME for provable execution ceiling (ADR-0007)
             try (Statement sessionStmt = conn.createStatement()) {
                 sessionStmt.execute("SET SESSION MAX_EXECUTION_TIME = " + timeoutMs);
@@ -182,7 +220,10 @@ public class MySqlQueryExecutor {
                 log.debug("SET SESSION MAX_EXECUTION_TIME unsupported on target DB, relying on JDBC timeout");
             }
 
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            try (PreparedStatement ps = conn.prepareStatement(taggedSql)) {
+                if (tracker != null && connectionId > 0) {
+                    tracker.bind(dataSource, connectionId, ps);
+                }
                 ps.setQueryTimeout(timeoutSec);
                 ps.setMaxRows(maxRows);
                 for (int i = 0; i < params.size(); i++) {

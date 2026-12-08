@@ -1,8 +1,8 @@
 package com.dataapi.controlplane.web;
 
-import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.dataapi.common.model.ApiResponse;
+import com.dataapi.controlplane.security.AuthorizationService;
 import com.dataapi.controlplane.service.OpenApiExportService;
 import com.dataapi.controlplane.service.OpenApiExportService.ApiDocBundle;
 import com.dataapi.controlplane.service.SchemaDriftService;
@@ -31,20 +31,23 @@ public class ObservabilityAndCatalogController {
     private final DataApiMapper dataApiMapper;
     private final ApiVersionMapper apiVersionMapper;
     private final WorkspaceMapper workspaceMapper;
+    private final ConsumerAppMapper consumerAppMapper;
     private final SubscriptionMapper subscriptionMapper;
     private final SchemaDriftService schemaDriftService;
     private final OpenApiExportService openApiExportService;
+    private final AuthorizationService authz;
     private final StringRedisTemplate redisTemplate;
 
     @PostMapping("/console-api/v1/datasources/{id}/sync-metadata")
     public ApiResponse<DriftReport> syncDatasourceMetadata(@PathVariable Long id) {
-        StpUtil.checkLogin();
+        authz.requireDatasourceRole(id, AuthorizationService.DEV_OR_ADMIN);
         return ApiResponse.ok(UUID.randomUUID().toString(), schemaDriftService.syncAndDetectDrift(id));
     }
 
     @GetMapping("/console-api/v1/observability/overview")
-    public ApiResponse<Map<String, Object>> overview() {
-        StpUtil.checkLogin();
+    public ApiResponse<Map<String, Object>> overview(@RequestParam(required = false) Long workspaceId) {
+        SysUser user = authz.requireConsoleUser();
+        Set<Long> allowedWorkspaces = authz.resolveAuthorizedWorkspaceIds(user, workspaceId);
         LocalDateTime now = LocalDateTime.now(ZONE);
         List<Map<String, Object>> series = new ArrayList<>();
         long totalRequests30m = 0;
@@ -80,12 +83,31 @@ public class ObservabilityAndCatalogController {
             ));
         }
 
-        long publishedVersionCount = apiVersionMapper.selectCount(
-                new LambdaQueryWrapper<ApiVersion>().eq(ApiVersion::getStatus, "PUBLISHED"));
-        long pendingSubscriptions = subscriptionMapper.selectCount(
-                new LambdaQueryWrapper<Subscription>().eq(Subscription::getStatus, "PENDING"));
-        long driftedApis = dataApiMapper.selectCount(
-                new LambdaQueryWrapper<DataApi>().eq(DataApi::getDriftStatus, "DRIFT_DETECTED"));
+        long publishedVersionCount;
+        long pendingSubscriptions;
+        long driftedApis;
+        if (allowedWorkspaces == null) {
+            publishedVersionCount = apiVersionMapper.selectCount(
+                    new LambdaQueryWrapper<ApiVersion>().eq(ApiVersion::getStatus, "PUBLISHED"));
+            pendingSubscriptions = subscriptionMapper.selectCount(
+                    new LambdaQueryWrapper<Subscription>().eq(Subscription::getStatus, "PENDING"));
+            driftedApis = dataApiMapper.selectCount(
+                    new LambdaQueryWrapper<DataApi>().eq(DataApi::getDriftStatus, "DRIFT_DETECTED"));
+        } else if (allowedWorkspaces.isEmpty()) {
+            publishedVersionCount = 0;
+            pendingSubscriptions = 0;
+            driftedApis = 0;
+        } else {
+            List<Long> apiIds = dataApiMapper.selectList(
+                            new LambdaQueryWrapper<DataApi>().in(DataApi::getWorkspaceId, allowedWorkspaces))
+                    .stream().map(DataApi::getId).toList();
+            publishedVersionCount = apiIds.isEmpty() ? 0 : apiVersionMapper.selectCount(
+                    new LambdaQueryWrapper<ApiVersion>().in(ApiVersion::getApiId, apiIds).eq(ApiVersion::getStatus, "PUBLISHED"));
+            pendingSubscriptions = apiIds.isEmpty() ? 0 : subscriptionMapper.selectCount(
+                    new LambdaQueryWrapper<Subscription>().in(Subscription::getApiId, apiIds).eq(Subscription::getStatus, "PENDING"));
+            driftedApis = dataApiMapper.selectCount(
+                    new LambdaQueryWrapper<DataApi>().in(DataApi::getWorkspaceId, allowedWorkspaces).eq(DataApi::getDriftStatus, "DRIFT_DETECTED"));
+        }
 
         return ApiResponse.ok(UUID.randomUUID().toString(), Map.of(
                 "totalRequests30m", totalRequests30m,
@@ -99,16 +121,24 @@ public class ObservabilityAndCatalogController {
     }
 
     @GetMapping("/console-api/v1/observability/access-logs")
-    public ApiResponse<List<AccessLog>> queryAccessLogs(@RequestParam(required = false) String requestId,
+    public ApiResponse<List<AccessLog>> queryAccessLogs(@RequestParam(required = false) Long workspaceId,
+                                                        @RequestParam(required = false) String requestId,
                                                         @RequestParam(required = false) String appKey,
                                                         @RequestParam(required = false) String governanceOutcome,
                                                         @RequestParam(required = false) Integer httpStatus,
                                                         @RequestParam(defaultValue = "50") int limit) {
-        StpUtil.checkLogin();
+        SysUser user = authz.requireConsoleUser();
+        Set<String> allowedCodes = authz.resolveAuthorizedWorkspaceCodes(user, workspaceId);
+        if (allowedCodes != null && allowedCodes.isEmpty()) {
+            return ApiResponse.ok(UUID.randomUUID().toString(), List.of());
+        }
         int safeLimit = Math.min(Math.max(1, limit), 200);
         LambdaQueryWrapper<AccessLog> qw = new LambdaQueryWrapper<AccessLog>()
                 .orderByDesc(AccessLog::getRequestedAt)
                 .last("LIMIT " + safeLimit);
+        if (allowedCodes != null) {
+            qw.in(AccessLog::getWorkspaceCode, allowedCodes);
+        }
         if (requestId != null && !requestId.isBlank()) qw.eq(AccessLog::getRequestId, requestId.trim());
         if (appKey != null && !appKey.isBlank()) qw.eq(AccessLog::getAppKey, appKey.trim());
         if (governanceOutcome != null && !governanceOutcome.isBlank()) qw.eq(AccessLog::getGovernanceOutcome, governanceOutcome.trim());
@@ -120,7 +150,7 @@ public class ObservabilityAndCatalogController {
 
     @GetMapping("/portal-api/v1/catalog")
     public ApiResponse<List<Map<String, Object>>> portalCatalog(@RequestParam(required = false) String keyword) {
-        StpUtil.checkLogin();
+        authz.requirePortalUser();
         Map<Long, Workspace> wsMap = workspaceMapper.selectList(null).stream()
                 .collect(Collectors.toMap(Workspace::getId, w -> w, (a, b) -> b));
         Map<Long, DataApi> apiMap = dataApiMapper.selectList(null).stream()
@@ -163,17 +193,31 @@ public class ObservabilityAndCatalogController {
     @GetMapping("/portal-api/v1/catalog/versions/{versionId}/openapi")
     public ApiResponse<ApiDocBundle> exportOpenApi(@PathVariable Long versionId,
                                                    @RequestParam(required = false) String gatewayBaseUrl) {
-        StpUtil.checkLogin();
+        authz.requirePortalUser();
         return ApiResponse.ok(UUID.randomUUID().toString(),
                 openApiExportService.generateForVersion(versionId, gatewayBaseUrl));
     }
 
     @GetMapping("/portal-api/v1/subscriptions")
     public ApiResponse<List<Subscription>> mySubscriptions(@RequestParam(required = false) Long appId) {
-        StpUtil.checkLogin();
-        LambdaQueryWrapper<Subscription> qw = new LambdaQueryWrapper<Subscription>().orderByDesc(Subscription::getId);
-        if (appId != null) qw.eq(Subscription::getAppId, appId);
-        return ApiResponse.ok(UUID.randomUUID().toString(), subscriptionMapper.selectList(qw));
+        SysUser user = authz.requirePortalUser();
+        if (appId != null) {
+            authz.requirePortalAppOwner(appId);
+            return ApiResponse.ok(UUID.randomUUID().toString(), subscriptionMapper.selectList(
+                    new LambdaQueryWrapper<Subscription>().eq(Subscription::getAppId, appId).orderByDesc(Subscription::getId)));
+        }
+        if (authz.isSuperAdmin(user)) {
+            return ApiResponse.ok(UUID.randomUUID().toString(), subscriptionMapper.selectList(
+                    new LambdaQueryWrapper<Subscription>().orderByDesc(Subscription::getId)));
+        }
+        List<Long> ownedAppIds = consumerAppMapper.selectList(
+                        new LambdaQueryWrapper<ConsumerApp>().eq(ConsumerApp::getOwnerUserId, user.getId()))
+                .stream().map(ConsumerApp::getId).toList();
+        if (ownedAppIds.isEmpty()) {
+            return ApiResponse.ok(UUID.randomUUID().toString(), List.of());
+        }
+        return ApiResponse.ok(UUID.randomUUID().toString(), subscriptionMapper.selectList(
+                new LambdaQueryWrapper<Subscription>().in(Subscription::getAppId, ownedAppIds).orderByDesc(Subscription::getId)));
     }
 
     private long parseLong(Object v) {

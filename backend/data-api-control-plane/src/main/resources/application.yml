@@ -43,10 +43,13 @@ sa-token:
 
 data-api:
   security:
-    # 32-byte Base64 AES-256-GCM master key (override via env in production!)
-    aes-master-key-base64: ${DATA_API_AES_MASTER_KEY:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+    # REQUIRED: 32-byte Base64 AES-256-GCM master key (no built-in production default!)
+    aes-master-key-base64: ${DATA_API_AES_MASTER_KEY}
     aes-key-version: ${DATA_API_AES_KEY_VERSION:v1}
-    jwt-secret: ${DATA_API_JWT_SECRET:data-api-platform-dev-jwt-secret-key-at-least-32-bytes-long}
+    # REQUIRED: >= 32-byte JWT signing secret (no built-in production default!)
+    jwt-secret: ${DATA_API_JWT_SECRET}
+    # Optional one-time admin password initializer (>= 8 chars) for first-time setup
+    init-admin-password: ${DATA_API_INIT_ADMIN_PASSWORD:}
   sync:
     redis-channel: dataapi:sync:events
   dry-run:

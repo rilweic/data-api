@@ -2,6 +2,7 @@
 import { ArrowDown, Coin, Connection, DArrowLeft, DArrowRight, DataBoard, Document, Histogram } from '@element-plus/icons-vue'
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { consoleApi } from '@/api'
 
 const route = useRoute()
 const router = useRouter()
@@ -34,9 +35,15 @@ function toggle() {
   localStorage.setItem('data-api-sider-collapsed', collapsed.value ? '1' : '0')
 }
 
-function logout() {
-  localStorage.removeItem('data_api_console_token')
-  router.replace('/login')
+async function logout() {
+  try {
+    await consoleApi.post('/auth/logout')
+  } catch {
+    // ignore network/session errors during logout cleanup
+  } finally {
+    localStorage.removeItem('data_api_console_token')
+    router.replace('/login')
+  }
 }
 </script>
 

@@ -8,12 +8,14 @@ import com.dataapi.common.masking.MaskingService;
 import com.dataapi.common.masking.MaskingService.MaskingResult;
 import com.dataapi.common.masking.MaskingService.MaskingRule;
 import com.dataapi.common.model.ApiResponse;
+import com.dataapi.common.validation.ParamSchemaValidator;
 import com.dataapi.dataplane.auth.M2MAuthService;
 import com.dataapi.dataplane.auth.M2MAuthService.AuthContext;
 import com.dataapi.dataplane.observability.AsyncAccessLogWriter;
 import com.dataapi.dataplane.observability.RuntimeMetricsRecorder;
 import com.dataapi.dataplane.sync.ContiguousWatermarkSyncManager;
 import com.dataapi.datasource.executor.ElasticsearchQueryExecutor;
+import com.dataapi.datasource.executor.MySqlExecutionTracker;
 import com.dataapi.datasource.executor.MySqlQueryExecutor;
 import com.dataapi.datasource.model.DatasourceModels.*;
 import com.dataapi.datasource.pool.DatasourcePoolManager;
@@ -63,6 +65,7 @@ public class RuntimeApiController {
     private final ElasticsearchQueryExecutor esExecutor;
     private final SqlSecurityAuditor sqlAuditor;
     private final MaskingService maskingService;
+    private final ParamSchemaValidator paramSchemaValidator;
     private final AsyncAccessLogWriter accessLogWriter;
     private final RuntimeMetricsRecorder metricsRecorder;
     private final ObjectMapper objectMapper;
@@ -119,7 +122,7 @@ public class RuntimeApiController {
             auth = authService.authenticateAndAuthorize(
                     snapshot, version.getId(), guardrails, request, queryParams, rawBody);
 
-            // 4. Pre-cache dataset whitelist gate (ensures narrowing allowed_datasets immediately blocks stale cache!)
+            // 4. Pre-cache dataset whitelist gate + Parameter parsing & paramSchema validation BEFORE Rate Limit / Quota!
             Set<String> allowedDatasets = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
             Set<String> referencedDatasets = new LinkedHashSet<>(fromJsonList(version.getReferencedDatasets()));
             try {
@@ -128,6 +131,8 @@ public class RuntimeApiController {
                 outcome = "DATASET_DENIED";
                 throw be;
             }
+            Map<String, Object> params = mergeParams(queryParams, rawBody);
+            paramSchemaValidator.validateAndApplyDefaults(version.getParamSchema(), params);
 
             // 5. Quota read-only pre-check -> 5-tier QPS Rate Limit -> Atomic {subId} Day+Month Quota Reserve
             int activeReplicas = 1;
@@ -150,8 +155,6 @@ public class RuntimeApiController {
             quotaReservation = quotaService.reserve(auth.getSubscription(), requestId, activeReplicas);
             quotaCharged = quotaReservation.isReserved() ? 1 : 0;
 
-            // Parse merged parameters
-            Map<String, Object> params = mergeParams(queryParams, rawBody);
             CacheConfig cacheConfig = parseJson(version.getCacheConfig(), CacheConfig.class, new CacheConfig());
             String cacheKey = buildEpochCacheKey(version, ds, params);
 
@@ -198,6 +201,7 @@ public class RuntimeApiController {
 
             final DatasourceEntity targetDs = ds;
             final ApiVersion targetVersion = version;
+            final MySqlExecutionTracker mysqlTracker = new MySqlExecutionTracker(requestId);
             QueryExecutionResult execResult;
             try {
                 execResult = resilienceManager.execute(
@@ -205,8 +209,9 @@ public class RuntimeApiController {
                         () -> concurrencyLeaseManager.executeBounded(
                                 targetDs.getPhysicalEndpointId(), physicalHardCap, targetDs.getId(), dsBudgetCap,
                                 callerTimeoutMs, maxOriginExecMs,
-                                () -> executeOriginQuery(targetDs, targetVersion, params, allowedDatasets, guardrails, maxOriginExecMs, requestId, physicalHardCap),
-                                () -> onOriginTimeoutCancel(targetDs, requestId)
+                                () -> executeOriginQuery(targetDs, targetVersion, params, allowedDatasets, guardrails, maxOriginExecMs, requestId, physicalHardCap, mysqlTracker),
+                                () -> triggerOriginCancel(targetDs, requestId, mysqlTracker),
+                                () -> confirmOriginTerminated(targetDs, requestId, mysqlTracker)
                         ));
             } catch (BusinessException | DatasourceConnectivityException originFailure) {
                 ResponseEntity<ApiResponse<?>> fallbackResp = tryFallback(
@@ -304,14 +309,15 @@ public class RuntimeApiController {
                                                     GuardrailConfig guardrails,
                                                     int maxOriginExecMs,
                                                     String requestId,
-                                                    int physicalHardCap) {
+                                                    int physicalHardCap,
+                                                    MySqlExecutionTracker mysqlTracker) {
         if ("MYSQL".equalsIgnoreCase(ds.getType())) {
             var pool = poolManager.getOrCreateMySqlPool(ds, Math.max(2, physicalHardCap));
             if ("WIZARD".equalsIgnoreCase(version.getQueryMode())) {
                 WizardConfig wizard = parseJson(version.getWizardConfig(), WizardConfig.class, new WizardConfig());
-                return mySqlExecutor.executeWizard(pool, wizard, params, allowedDatasets, guardrails, maxOriginExecMs);
+                return mySqlExecutor.executeWizard(pool, wizard, params, allowedDatasets, guardrails, maxOriginExecMs, mysqlTracker);
             }
-            return mySqlExecutor.executeTemplate(pool, version.getQueryTemplate(), params, allowedDatasets, guardrails, maxOriginExecMs);
+            return mySqlExecutor.executeTemplate(pool, version.getQueryTemplate(), params, allowedDatasets, guardrails, maxOriginExecMs, mysqlTracker);
         } else {
             var esClient = poolManager.getOrCreateEsClient(ds);
             if ("WIZARD".equalsIgnoreCase(version.getQueryMode())) {
@@ -323,14 +329,24 @@ public class RuntimeApiController {
         }
     }
 
-    private void onOriginTimeoutCancel(DatasourceEntity ds, String requestId) {
+    private void triggerOriginCancel(DatasourceEntity ds, String requestId, MySqlExecutionTracker mysqlTracker) {
+        if ("MYSQL".equalsIgnoreCase(ds.getType())) {
+            mysqlTracker.cancelOnOrigin();
+        } else if ("ELASTICSEARCH".equalsIgnoreCase(ds.getType())) {
+            var esClient = poolManager.getOrCreateEsClient(ds);
+            esExecutor.cancelAndConfirmByOpaqueId(esClient, requestId);
+        }
+    }
+
+    private boolean confirmOriginTerminated(DatasourceEntity ds, String requestId, MySqlExecutionTracker mysqlTracker) {
+        if ("MYSQL".equalsIgnoreCase(ds.getType())) {
+            return mysqlTracker.confirmOriginTerminated();
+        }
         if ("ELASTICSEARCH".equalsIgnoreCase(ds.getType())) {
             var esClient = poolManager.getOrCreateEsClient(ds);
-            boolean confirmed = esExecutor.cancelAndConfirmByOpaqueId(esClient, requestId);
-            if (!confirmed) {
-                concurrencyLeaseManager.markDrainQuarantine(ds.getPhysicalEndpointId(), 15_000L);
-            }
+            return esExecutor.cancelAndConfirmByOpaqueId(esClient, requestId);
         }
+        return true;
     }
 
     private ResponseEntity<ApiResponse<?>> tryFallback(String requestId,
@@ -340,9 +356,11 @@ public class RuntimeApiController {
                                                        CacheConfig cacheConfig,
                                                        String cacheKey,
                                                        QuotaReservation quotaReservation) {
-        CircuitBreakerPolicy active = (apiPolicy != null && !"FAIL_FAST".equalsIgnoreCase(apiPolicy.getFallbackType()))
+        boolean apiEnabled = apiPolicy != null && Integer.valueOf(1).equals(apiPolicy.getEnabled());
+        boolean dsEnabled = dsPolicy != null && Integer.valueOf(1).equals(dsPolicy.getEnabled());
+        CircuitBreakerPolicy active = (apiEnabled && !"FAIL_FAST".equalsIgnoreCase(apiPolicy.getFallbackType()))
                 ? apiPolicy
-                : dsPolicy;
+                : (dsEnabled ? dsPolicy : null);
         if (active == null || active.getFallbackType() == null || "FAIL_FAST".equalsIgnoreCase(active.getFallbackType())) {
             return null;
         }

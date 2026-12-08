@@ -82,14 +82,18 @@ class M1DataPlaneIntegrationTest {
         assertThat(syncManager.isLeaseHealthy()).isTrue();
         String suffix = UUID.randomUUID().toString().substring(0, 8);
 
-        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS demo_orders (" +
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS demo_orders_dp_test (" +
                 "id BIGINT PRIMARY KEY, order_no VARCHAR(64), customer_mobile VARCHAR(32), amount DECIMAL(10,2), status VARCHAR(16))");
-        jdbcTemplate.update("REPLACE INTO demo_orders (id, order_no, customer_mobile, amount, status) VALUES (1, 'ORD-001', '13812345678', 299.50, 'PAID')");
+        jdbcTemplate.execute("TRUNCATE TABLE demo_orders_dp_test");
+        jdbcTemplate.update("INSERT INTO demo_orders_dp_test (id, order_no, customer_mobile, amount, status) VALUES (1, 'ORD-001', '13812345678', 299.50, 'PAID')");
+        jdbcTemplate.update("INSERT INTO demo_orders_dp_test (id, order_no, customer_mobile, amount, status) VALUES (2, 'ORD-002', '13900001111', 199.00, 'PAID')");
 
         // Setup Datasource + API + v1 + v2
         DatasourceEntity existingMysql = datasourceMapper.selectList(null).stream()
                 .filter(d -> "MYSQL".equals(d.getType()) && d.getSecretCiphertext() != null)
                 .findFirst().orElseThrow();
+        concurrencyLeaseManager.seedFreshEndpointEpochIfAbsent(existingMysql.getPhysicalEndpointId());
+        concurrencyLeaseManager.clearSharedDrainIfDrained(existingMysql.getPhysicalEndpointId());
 
         DatasourceEntity ds = new DatasourceEntity();
         ds.setWorkspaceId(1L);
@@ -101,7 +105,7 @@ class M1DataPlaneIntegrationTest {
         ds.setUsername("root");
         ds.setSecretCiphertext(existingMysql.getSecretCiphertext());
         ds.setSecretKeyVersion("v1");
-        ds.setAllowedDatasets("[\"demo_orders\"]");
+        ds.setAllowedDatasets("[\"demo_orders_dp_test\"]");
         ds.setBudgetConfig("{\"clusterMaxConcurrent\":20,\"connectTimeoutMs\":5000,\"queryTimeoutMs\":10000}");
         ds.setPolicyEpoch(1L);
         ds.setStatus("ENABLED");
@@ -125,9 +129,10 @@ class M1DataPlaneIntegrationTest {
         ver1.setVersionTag("v1");
         ver1.setStatus("PUBLISHED");
         ver1.setQueryMode("TEMPLATE");
-        ver1.setDatasetName("demo_orders");
-        ver1.setReferencedDatasets("[\"demo_orders\"]");
-        ver1.setQueryTemplate("SELECT id, order_no, customer_mobile, amount FROM demo_orders WHERE status = #{status}");
+        ver1.setDatasetName("demo_orders_dp_test");
+        ver1.setReferencedDatasets("[\"demo_orders_dp_test\"]");
+        ver1.setQueryTemplate("SELECT id, order_no, customer_mobile, amount FROM demo_orders_dp_test WHERE status = #{status} ORDER BY id ASC");
+        ver1.setParamSchema("[{\"name\":\"status\",\"type\":\"STRING\",\"required\":true}]");
         ver1.setGuardrailConfig("{\"maxPageSize\":100,\"maxOffset\":1000,\"queryTimeoutMs\":5000}");
         ver1.setCacheConfig("{\"enabled\":true,\"l1Enabled\":true,\"l1TtlSeconds\":30,\"l2TtlSeconds\":60,\"staleTtlSeconds\":300,\"cacheHitCountsQuota\":true}");
         ver1.setCacheEpoch(1L);
@@ -142,9 +147,9 @@ class M1DataPlaneIntegrationTest {
         ver2.setVersionTag("v2");
         ver2.setStatus("PUBLISHED");
         ver2.setQueryMode("TEMPLATE");
-        ver2.setDatasetName("demo_orders");
-        ver2.setReferencedDatasets("[\"demo_orders\"]");
-        ver2.setQueryTemplate("SELECT id, order_no, customer_mobile, amount FROM demo_orders WHERE status = #{status}");
+        ver2.setDatasetName("demo_orders_dp_test");
+        ver2.setReferencedDatasets("[\"demo_orders_dp_test\"]");
+        ver2.setQueryTemplate("SELECT id, order_no, customer_mobile, amount FROM demo_orders_dp_test WHERE status = #{status}");
         ver2.setGuardrailConfig("{\"maxPageSize\":100,\"maxOffset\":1000,\"queryTimeoutMs\":5000}");
         ver2.setCacheConfig("{\"enabled\":false}");
         ver2.setCacheEpoch(1L);
@@ -199,7 +204,23 @@ class M1DataPlaneIntegrationTest {
         HttpHeaders jwtHeaders = new HttpHeaders();
         jwtHeaders.setBearerAuth(jwt);
 
-        // 2. Call v1 with JWT -> 200 MISS + masked phone; 2nd call -> 200 HIT-L1
+        // 2. Verify #5 (paramSchema validation BEFORE quota reserve) & #7 (MySQL template page 2 returns row 2!)
+        String dayQuotaKeyInit = SameSlotQuotaService.dayKey(subV1.getId(), LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        ResponseEntity<ApiResponse> missingParamResp = restTemplate.exchange(
+                "/api/default/v1/dp-orders-" + suffix, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
+        assertThat(missingParamResp.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(missingParamResp.getBody().getCode()).isEqualTo("PARAM_INVALID");
+        assertThat(redisTemplate.opsForValue().get(dayQuotaKeyInit)).isNull(); // 400 MUST NOT burn quota!
+
+        // Page 1 (pageSize=1) returns ORD-001; Page 2 (pageSize=1) returns ORD-002 (never repeats page 1!)
+        String urlPage1 = "/api/default/v1/dp-orders-" + suffix + "?status=PAID&page=1&pageSize=1";
+        String urlPage2 = "/api/default/v1/dp-orders-" + suffix + "?status=PAID&page=2&pageSize=1";
+        ResponseEntity<ApiResponse> p1 = restTemplate.exchange(urlPage1, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
+        ResponseEntity<ApiResponse> p2 = restTemplate.exchange(urlPage2, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
+        assertThat(p1.getBody().getData().toString()).contains("ORD-001").doesNotContain("ORD-002");
+        assertThat(p2.getBody().getData().toString()).contains("ORD-002").doesNotContain("ORD-001");
+
+        // Call v1 with JWT -> 200 MISS + masked phone; 2nd call -> 200 HIT-L1
         String urlV1 = "/api/default/v1/dp-orders-" + suffix + "?status=PAID";
         ResponseEntity<ApiResponse> r1 = restTemplate.exchange(urlV1, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
         assertThat(r1.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -294,6 +315,16 @@ class M1DataPlaneIntegrationTest {
             ResponseEntity<ApiResponse> fbResp = restTemplate.exchange(uncachedUrl, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
             assertThat(fbResp.getStatusCode()).isEqualTo(HttpStatus.OK);
             assertThat(fbResp.getHeaders().getFirst("X-DataApi-Fallback")).isEqualTo("static");
+
+            // Now DISABLE the circuit breaker policy (enabled=0) -> STATIC_JSON fallback MUST NOT turn errors into 200!
+            staticFb.setEnabled(0);
+            circuitBreakerPolicyMapper.updateById(staticFb);
+            long vCbDisabled = recordChange("CIRCUIT_BREAKER", staticFb.getId(), "UPSERT");
+            syncUpTo(vCbDisabled, "CIRCUIT_BREAKER", staticFb.getId(), "UPSERT");
+            Thread.sleep(1100);
+            ResponseEntity<ApiResponse> disabledFbResp = restTemplate.exchange(uncachedUrl, HttpMethod.GET, new HttpEntity<>(jwtHeaders), ApiResponse.class);
+            assertThat(disabledFbResp.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+            assertThat(disabledFbResp.getHeaders().getFirst("X-DataApi-Fallback")).isNull();
         } finally {
             concurrencyLeaseManager.setSimulatedRedisOutage(false);
         }

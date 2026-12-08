@@ -63,8 +63,8 @@ public class ConsistentSnapshotLoader {
             rls.put(RuntimeSnapshot.policyKey(p.getTargetType(), p.getTargetId()), p);
         }
         Map<String, CircuitBreakerPolicy> cbs = new HashMap<>();
-        for (CircuitBreakerPolicy p : circuitBreakerPolicyMapper.selectList(
-                new LambdaQueryWrapper<CircuitBreakerPolicy>().eq(CircuitBreakerPolicy::getEnabled, 1))) {
+        // Load BOTH enabled=1 and enabled=0 so explicit disable is distinguished from platform default!
+        for (CircuitBreakerPolicy p : circuitBreakerPolicyMapper.selectList(null)) {
             cbs.put(RuntimeSnapshot.policyKey(p.getTargetType(), p.getTargetId()), p);
         }
 

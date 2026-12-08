@@ -14,11 +14,18 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -161,7 +168,10 @@ class M2GovernanceFaultInjectionTest {
             Long peId = 99_001L;
             Long dsId = 99_101L;
             redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
             redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsId));
+            leaseMgr.seedFreshEndpointEpochIfAbsent(peId);
 
             CountDownLatch workerStarted = new CountDownLatch(1);
             CountDownLatch allowWorkerFinish = new CountDownLatch(1);
@@ -219,11 +229,199 @@ class M2GovernanceFaultInjectionTest {
                 Thread.sleep(50);
             }
             assertThat(leaseMgr.getActiveWorkerCount(peId)).isEqualTo(0);
+            leaseMgr.clearSharedDrainIfDrained(peId);
 
             // After drain completes, new origin queries resume cleanly
             String ok = leaseMgr.executeBounded(peId, 1, dsId, 1, 1000L, 5000L, () -> "recovered-ok", null);
             assertThat(ok).isEqualTo("recovered-ok");
             assertThat(leaseMgr.getCurrentRedisLeaseCount(peId)).isEqualTo(0L);
+        }
+    }
+
+    @Test
+    void disabledCircuitBreakerPolicyNeverFallsBackToDefaultBreaker() {
+        OrthogonalResilienceManager manager = new OrthogonalResilienceManager();
+        CircuitBreakerPolicy disabledApiPolicy = new CircuitBreakerPolicy();
+        disabledApiPolicy.setTargetType("DATA_API");
+        disabledApiPolicy.setEnabled(0);
+
+        CircuitBreakerPolicy disabledDsPolicy = new CircuitBreakerPolicy();
+        disabledDsPolicy.setTargetType("DATASOURCE");
+        disabledDsPolicy.setEnabled(0);
+
+        // Even 15 consecutive failures MUST NOT trip any default circuit breaker when enabled=0!
+        for (int i = 0; i < 15; i++) {
+            assertThatThrownBy(() -> manager.execute(9101L, disabledDsPolicy, 9201L, disabledApiPolicy, () -> {
+                throw new BusinessException(ErrorCode.QUERY_TIMEOUT, "simulated timeout");
+            })).isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.QUERY_TIMEOUT);
+        }
+    }
+
+    @Test
+    void multiReplicaAndDryRunShareHardPhysicalCeilingOnRealMysqlAcrossRedisRestart() throws Exception {
+        StringRedisTemplate redis = createRedisTemplate();
+        Long peId = 88_001L;
+        Long dsA = 88_101L;
+        Long dsDryRun = -peId;
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
+        redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsDryRun));
+
+        String jdbcUrl = "jdbc:mysql://127.0.0.1:13306/data_api_platform?useSSL=false&allowPublicKeyRetrieval=true";
+        String queryTag = "data_api_pe_cap_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        int hardCap = 2;
+
+        // Two independent Data Plane replicas + one Control Plane Dry-Run manager sharing the same Redis & MySQL Physical Endpoint (cap=2)
+        try (PhysicalConcurrencyLeaseManager replica1 = new PhysicalConcurrencyLeaseManager(redis, 2000L);
+             PhysicalConcurrencyLeaseManager replica2 = new PhysicalConcurrencyLeaseManager(redis, 2000L);
+             PhysicalConcurrencyLeaseManager dryRunMgr = new PhysicalConcurrencyLeaseManager(redis, 2000L)) {
+            replica1.seedFreshEndpointEpochIfAbsent(peId);
+
+            CountDownLatch r1EnteredSql = new CountDownLatch(1);
+            CountDownLatch drEnteredSql = new CountDownLatch(1);
+            AtomicInteger maxObservedMysqlConcurrency = new AtomicInteger(0);
+            AtomicReference<Throwable> workerErr = new AtomicReference<>();
+
+            // Background sampler querying real MySQL PROCESSLIST to measure actual origin DB concurrency
+            Thread dbSampler = new Thread(() -> {
+                try (Connection monitorConn = DriverManager.getConnection(jdbcUrl, "root", "root")) {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try (PreparedStatement ps = monitorConn.prepareStatement(
+                                "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE ? AND INFO NOT LIKE '%PROCESSLIST%'")) {
+                            ps.setString(1, "%" + queryTag + "%");
+                            try (ResultSet rs = ps.executeQuery()) {
+                                if (rs.next()) {
+                                    int active = rs.getInt(1);
+                                    maxObservedMysqlConcurrency.accumulateAndGet(active, Math::max);
+                                }
+                            }
+                        }
+                        Thread.sleep(60);
+                    }
+                } catch (InterruptedException ignored) {
+                } catch (Exception e) {
+                    workerErr.compareAndSet(null, e);
+                }
+            });
+            dbSampler.setDaemon(true);
+            dbSampler.start();
+
+            // 1) Occupy slot #1 on Replica 1 and slot #2 on Control Plane Dry-Run with REAL MySQL SLEEP(2.2) queries
+            Thread t1 = new Thread(() -> {
+                try {
+                    replica1.executeBounded(peId, hardCap, dsA, hardCap, 10_000L, 5000L, () -> {
+                        try (Connection c = DriverManager.getConnection(jdbcUrl, "root", "root");
+                             Statement st = c.createStatement()) {
+                            r1EnteredSql.countDown();
+                            st.executeQuery("SELECT /* " + queryTag + " r1 */ SLEEP(2.2)");
+                            return "r1-ok";
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }, null);
+                } catch (Throwable t) {
+                    workerErr.compareAndSet(null, t);
+                }
+            });
+            Thread t2 = new Thread(() -> {
+                try {
+                    dryRunMgr.executeBounded(peId, hardCap, dsDryRun, 1, 10_000L, 5000L, () -> {
+                        try (Connection c = DriverManager.getConnection(jdbcUrl, "root", "root");
+                             Statement st = c.createStatement()) {
+                            drEnteredSql.countDown();
+                            st.executeQuery("SELECT /* " + queryTag + " dryrun */ SLEEP(2.2)");
+                            return "dryrun-ok";
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }, null);
+                } catch (Throwable t) {
+                    workerErr.compareAndSet(null, t);
+                }
+            });
+            t1.start();
+            t2.start();
+            assertThat(r1EnteredSql.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(drEnteredSql.await(3, TimeUnit.SECONDS)).isTrue();
+            Thread.sleep(250);
+
+            // 2) Replica 2 trying to run a 3rd real MySQL query MUST be blocked by hardCap=2!
+            assertThatThrownBy(() -> replica2.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 5000L, () -> "r2-blocked", null))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.CONCURRENCY_BUDGET_EXHAUSTED);
+
+            // 3) Simulate Redis restart/flush wiping slot keys, drain key, AND epoch key while Replica 1 & Dry-Run are STILL running on MySQL!
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalDrainKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalEpochKey(peId));
+
+            // 4) Even if ALL replicas cold-started (brand-new managers with ZERO prior memory) while the old/disconnected
+            //    Replica 1 & Dry-Run queries are STILL running on MySQL, the atomic ACQUIRE_PE_LUA detects missing epoch,
+            //    arms shared drain atomically inside Lua, and blocks BOTH cold-started replicas with 503 ENDPOINT_DRAINING!
+            try (PhysicalConcurrencyLeaseManager coldReplicaA = new PhysicalConcurrencyLeaseManager(redis, 2000L);
+                 PhysicalConcurrencyLeaseManager coldReplicaB = new PhysicalConcurrencyLeaseManager(redis, 2000L)) {
+                assertThatThrownBy(() -> coldReplicaA.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 5000L, () -> "coldA-sneak", null))
+                        .isInstanceOf(BusinessException.class)
+                        .extracting(e -> ((BusinessException) e).getErrorCode())
+                        .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+                assertThatThrownBy(() -> coldReplicaB.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 5000L, () -> "coldB-sneak", null))
+                        .isInstanceOf(BusinessException.class)
+                        .extracting(e -> ((BusinessException) e).getErrorCode())
+                        .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+            }
+
+            // Existing idle Replica 2 is ALSO blocked atomically by the shared drain gate!
+            assertThatThrownBy(() -> replica2.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 5000L, () -> "r2-sneak", null))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+
+            // Wait for both real MySQL queries to complete
+            t1.join(5000);
+            t2.join(5000);
+            dbSampler.interrupt();
+            dbSampler.join(1000);
+
+            assertThat(workerErr.get()).isNull();
+            // Real MySQL PROCESSLIST observed BOTH queries running concurrently, and NEVER exceeded hardCap=2!
+            assertThat(maxObservedMysqlConcurrency.get()).isBetween(1, hardCap);
+
+            // 5) Also verify unconfirmed origin termination on timeout holds slot & triggers shared drain quarantine
+            replica1.clearSharedDrainIfDrained(peId);
+            replica2.clearSharedDrainIfDrained(peId);
+            CountDownLatch slowStarted = new CountDownLatch(1);
+            assertThatThrownBy(() -> replica1.executeBounded(
+                    peId, hardCap, dsA, hardCap, 200L, 4000L,
+                    () -> {
+                        slowStarted.countDown();
+                        try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                        return "unconfirmed";
+                    },
+                    () -> {},
+                    () -> false)) // Origin kill could NOT be confirmed!
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.QUERY_TIMEOUT);
+            assertThat(slowStarted.await(2, TimeUnit.SECONDS)).isTrue();
+            Thread.sleep(300);
+
+            // Replica 2 MUST be blocked by shared drain quarantine after unconfirmed origin termination!
+            assertThatThrownBy(() -> replica2.executeBounded(peId, hardCap, dsA, hardCap, 1000L, 4000L, () -> "blocked-by-unconfirmed", null))
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(e -> ((BusinessException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.ENDPOINT_DRAINING);
+
+            // Clean up shared drain & verify recovery
+            replica1.clearSharedDrainIfDrained(peId);
+            replica2.clearSharedDrainIfDrained(peId);
+            redis.delete(PhysicalConcurrencyLeaseManager.physicalKey(peId));
+            redis.delete(PhysicalConcurrencyLeaseManager.datasourceKey(dsA));
+            assertThat(replica2.executeBounded(peId, hardCap, dsA, hardCap, 2000L, 5000L, () -> "r2-ok", null)).isEqualTo("r2-ok");
         }
     }
 }

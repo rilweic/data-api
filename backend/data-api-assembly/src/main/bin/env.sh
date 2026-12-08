@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Data API Platform — Centralized runtime environment configuration
-# Override any variable via shell environment before calling start/stop scripts.
+# Production secrets MUST be supplied via environment / KMS; no insecure defaults are baked in.
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export BASE_DIR="$(cd "${BIN_DIR}/.." && pwd)"
@@ -34,19 +34,35 @@ export DATA_API_MYSQL_HOST="${DATA_API_MYSQL_HOST:-127.0.0.1}"
 export DATA_API_MYSQL_PORT="${DATA_API_MYSQL_PORT:-13306}"
 export DATA_API_MYSQL_DB="${DATA_API_MYSQL_DB:-data_api_platform}"
 export DATA_API_MYSQL_USER="${DATA_API_MYSQL_USER:-root}"
-export DATA_API_MYSQL_PASSWORD="${DATA_API_MYSQL_PASSWORD:-root}"
+export DATA_API_MYSQL_PASSWORD="${DATA_API_MYSQL_PASSWORD:-}"
 
-# Platform Redis 7 (rate limit, same-slot quota, physical concurrency leases, Pub/Sub sync, L2 cache)
+# Platform Redis 7
 export DATA_API_REDIS_HOST="${DATA_API_REDIS_HOST:-127.0.0.1}"
 export DATA_API_REDIS_PORT="${DATA_API_REDIS_PORT:-6379}"
 export DATA_API_REDIS_PASSWORD="${DATA_API_REDIS_PASSWORD:-}"
 export DATA_API_REDIS_DB="${DATA_API_REDIS_DB:-0}"
 
-# Security keys (MUST override via KMS/env in production!)
-export DATA_API_AES_MASTER_KEY="${DATA_API_AES_MASTER_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}"
+# Security keys — REQUIRED externally on start (no built-in fallback defaults!)
 export DATA_API_AES_KEY_VERSION="${DATA_API_AES_KEY_VERSION:-v1}"
-export DATA_API_JWT_SECRET="${DATA_API_JWT_SECRET:-data-api-platform-dev-jwt-secret-key-at-least-32-bytes-long}"
+export DATA_API_AES_MASTER_KEY="${DATA_API_AES_MASTER_KEY:-}"
+export DATA_API_JWT_SECRET="${DATA_API_JWT_SECRET:-}"
+export DATA_API_INIT_ADMIN_PASSWORD="${DATA_API_INIT_ADMIN_PASSWORD:-}"
 
 # Startup / shutdown wait limits (seconds)
 export START_WAIT_SECONDS="${START_WAIT_SECONDS:-45}"
 export STOP_WAIT_SECONDS="${STOP_WAIT_SECONDS:-30}"
+
+require_production_secrets() {
+  local missing=0
+  if [ -z "${DATA_API_AES_MASTER_KEY}" ]; then
+    echo "[ERROR] DATA_API_AES_MASTER_KEY is required (generate with: openssl rand -base64 32)." >&2
+    missing=1
+  fi
+  if [ -z "${DATA_API_JWT_SECRET}" ] || [ "${#DATA_API_JWT_SECRET}" -lt 32 ]; then
+    echo "[ERROR] DATA_API_JWT_SECRET is required and must be >= 32 characters (generate with: openssl rand -hex 32)." >&2
+    missing=1
+  fi
+  if [ "${missing}" -ne 0 ]; then
+    exit 1
+  fi
+}

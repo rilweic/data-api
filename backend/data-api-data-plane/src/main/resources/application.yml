@@ -34,9 +34,10 @@ mybatis-plus:
 
 data-api:
   security:
-    aes-master-key-base64: ${DATA_API_AES_MASTER_KEY:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+    # REQUIRED: must be provided via environment / KMS (no built-in production default!)
+    aes-master-key-base64: ${DATA_API_AES_MASTER_KEY}
     aes-key-version: ${DATA_API_AES_KEY_VERSION:v1}
-    jwt-secret: ${DATA_API_JWT_SECRET:data-api-platform-dev-jwt-secret-key-at-least-32-bytes-long}
+    jwt-secret: ${DATA_API_JWT_SECRET}
   sync:
     redis-channel: dataapi:sync:events
     reconciliation-interval-ms: 10000

@@ -1,12 +1,13 @@
 package com.dataapi.controlplane.web;
 
-import cn.dev33.satoken.stp.StpUtil;
 import com.dataapi.common.model.ApiResponse;
+import com.dataapi.controlplane.security.AuthorizationService;
 import com.dataapi.controlplane.service.DatasourceService;
 import com.dataapi.datasource.model.DatasourceModels.BudgetConfig;
 import com.dataapi.datasource.model.DatasourceModels.EndpointConfig;
 import com.dataapi.domain.entity.DatasourceEntity;
 import com.dataapi.domain.entity.PhysicalEndpoint;
+import com.dataapi.domain.entity.SysUser;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
@@ -20,6 +21,7 @@ import java.util.UUID;
 public class ConsoleDatasourceController {
 
     private final DatasourceService datasourceService;
+    private final AuthorizationService authz;
 
     @Data
     public static class CreateDatasourceReq {
@@ -46,26 +48,25 @@ public class ConsoleDatasourceController {
 
     @GetMapping("/physical-endpoints")
     public ApiResponse<List<PhysicalEndpoint>> listPhysicalEndpoints() {
-        StpUtil.checkLogin();
+        authz.requireConsoleUser();
         return ApiResponse.ok(UUID.randomUUID().toString(), datasourceService.listPhysicalEndpoints());
     }
 
     @GetMapping("/workspaces/{workspaceId}/datasources")
     public ApiResponse<List<DatasourceEntity>> listDatasources(@PathVariable Long workspaceId) {
-        StpUtil.checkLogin();
+        authz.requireWorkspaceRole(workspaceId, AuthorizationService.ANY_MEMBER);
         List<DatasourceEntity> list = datasourceService.listByWorkspace(workspaceId);
-        // Never leak ciphertext to UI
         list.forEach(ds -> ds.setSecretCiphertext(null));
         return ApiResponse.ok(UUID.randomUUID().toString(), list);
     }
 
     @PostMapping("/datasources")
     public ApiResponse<DatasourceEntity> createDatasource(@RequestBody CreateDatasourceReq req) {
-        long operatorId = StpUtil.getLoginIdAsLong();
+        SysUser user = authz.requireWorkspaceRole(req.getWorkspaceId(), AuthorizationService.DEV_OR_ADMIN);
         DatasourceEntity created = datasourceService.create(
                 req.getWorkspaceId(), req.getCode(), req.getName(), req.getType(),
                 req.getEndpointConfig(), req.getUsername(), req.getPassword(),
-                req.getAllowedDatasets(), req.getBudgetConfig(), operatorId);
+                req.getAllowedDatasets(), req.getBudgetConfig(), user.getId());
         created.setSecretCiphertext(null);
         return ApiResponse.ok(UUID.randomUUID().toString(), created);
     }
@@ -73,7 +74,7 @@ public class ConsoleDatasourceController {
     @PutMapping("/datasources/{id}")
     public ApiResponse<DatasourceEntity> updateDatasource(@PathVariable Long id,
                                                           @RequestBody UpdateDatasourceReq req) {
-        StpUtil.checkLogin();
+        authz.requireDatasourceRole(id, AuthorizationService.DEV_OR_ADMIN);
         DatasourceEntity updated = datasourceService.update(
                 id, req.getName(), req.getEndpointConfig(), req.getUsername(),
                 req.getPassword(), req.getAllowedDatasets(), req.getBudgetConfig());

@@ -1,0 +1,61 @@
+server:
+  port: 0
+
+spring:
+  application:
+    name: data-api-control-plane-test
+  datasource:
+    url: jdbc:mysql://${DATA_API_MYSQL_HOST:127.0.0.1}:${DATA_API_MYSQL_PORT:13306}/${DATA_API_MYSQL_DB:data_api_platform}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&createDatabaseIfNotExist=true
+    username: ${DATA_API_MYSQL_USER:root}
+    password: ${DATA_API_MYSQL_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  data:
+    redis:
+      host: ${DATA_API_REDIS_HOST:127.0.0.1}
+      port: ${DATA_API_REDIS_PORT:6379}
+      password: ${DATA_API_REDIS_PASSWORD:}
+      database: ${DATA_API_REDIS_DB:0}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+sa-token:
+  token-name: Authorization
+  token-prefix: Bearer
+  timeout: 86400
+  active-timeout: -1
+  is-concurrent: true
+  is-share: false
+  token-style: uuid
+
+data-api:
+  security:
+    aes-master-key-base64: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+    aes-key-version: v1
+    jwt-secret: data-api-platform-test-only-jwt-secret-at-least-32-bytes
+    init-admin-password: test-admin-password-123
+  sync:
+    redis-channel: dataapi:sync:events
+  dry-run:
+    max-timeout-ms: 5000
+    max-rows: 100
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true

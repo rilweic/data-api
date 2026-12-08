@@ -80,7 +80,9 @@ data-api/
 
 ## 快速开始（本地开发）
 
-### 1. 配置环境变量（可选，已内置默认开发值）
+### 1. 配置必填安全密钥与中间件环境变量
+
+> **安全加固说明**：系统不再内置默认 `admin` 密码、AES 主密钥或 JWT 密钥。启动前必须显式配置外部密钥；首次初始化空库时需传入 `DATA_API_INIT_ADMIN_PASSWORD`（至少 8 位）完成管理员密码初始化，完成后可移除该环境变量。
 
 ```bash
 export DATA_API_MYSQL_HOST=127.0.0.1
@@ -93,15 +95,18 @@ export DATA_API_REDIS_HOST=127.0.0.1
 export DATA_API_REDIS_PORT=6379
 export DATA_API_REDIS_PASSWORD=""
 
-# 生产环境务必替换为随机 32 字节 Base64 主密钥与 JWT 密钥
-export DATA_API_AES_MASTER_KEY="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
-export DATA_API_JWT_SECRET="data-api-platform-dev-jwt-secret-key-at-least-32-bytes-long"
+# 必填：随机 32 字节 Base64 AES 主密钥与 >=32 字节 JWT 签名密钥
+export DATA_API_AES_MASTER_KEY="$(openssl rand -base64 32)"
+export DATA_API_JWT_SECRET="$(openssl rand -hex 32)"
+
+# 首次初始化管理员账号密码（仅首次建库或管理员未初始化时生效，长度 >= 8）
+export DATA_API_INIT_ADMIN_PASSWORD="ChangeMe!2026"
 ```
 
 ### 2. 启动后端服务
 
 ```bash
-# 终端 1：启动控制面（默认 8080，自动执行 Flyway 迁移并初始化默认账号 admin / admin123）
+# 终端 1：启动控制面（默认 8080，自动执行 Flyway 迁移并按 DATA_API_INIT_ADMIN_PASSWORD 初始化管理员）
 mvn -f backend/pom.xml -pl data-api-control-plane spring-boot:run
 
 # 终端 2：启动数据面（默认 8081，完成一致性冷启动后 Readiness 置为 UP）
@@ -113,14 +118,14 @@ mvn -f backend/pom.xml -pl data-api-data-plane spring-boot:run
 ```bash
 pnpm --dir frontend install
 
-# 终端 3：研发管理台 Console (http://localhost:5173)
+# 终端 3：研发管理台 Console (http://localhost:5173，需 PLATFORM_ADMIN / WORKSPACE_ADMIN / API_DEVELOPER 角色)
 pnpm --dir frontend dev:console
 
-# 终端 4：开发者自助门户 Portal (http://localhost:5174)
+# 终端 4：开发者自助门户 Portal (http://localhost:5174，与 Console 会话物理隔离)
 pnpm --dir frontend dev:portal
 ```
 
-> 默认管理员账号：`admin` / `admin123`（默认工作空间 `default`）。
+> Console 与 Portal 使用独立会话作用域（`console` / `portal`），退出登录会同时吊销服务端会话；控制面所有配置、审批与凭证签发操作均强制校验角色权限、Workspace 成员资格与 Consumer App 归属。
 
 ---
 
@@ -167,7 +172,13 @@ data-api-platform-0.1.0-SNAPSHOT/
 tar -xzf data-api-platform-0.1.0-SNAPSHOT.tar.gz
 cd data-api-platform-0.1.0-SNAPSHOT
 
-# 修改 bin/env.sh 或直接通过环境变量覆盖端口与中间件地址
+# 必须先配置外部加密密钥与数据库密码（也可写入 bin/env.sh）
+export DATA_API_AES_MASTER_KEY="$(openssl rand -base64 32)"
+export DATA_API_JWT_SECRET="$(openssl rand -hex 32)"
+export DATA_API_MYSQL_PASSWORD="your-mysql-password"
+# 首次初始化管理员密码（完成初始化后可取消设置）
+export DATA_API_INIT_ADMIN_PASSWORD="ChangeMe!2026"
+
 CONTROL_PLANE_PORT=8080 DATA_PLANE_PORT=8081 ./bin/start-all.sh
 
 # 查看状态（自动探测 /actuator/health 与 /actuator/health/readiness）

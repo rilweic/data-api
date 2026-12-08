@@ -268,7 +268,8 @@ public class ContiguousWatermarkSyncManager {
                 CircuitBreakerPolicy cb = circuitBreakerPolicyMapper.selectById(targetId);
                 if (cb != null) {
                     String k = RuntimeSnapshot.policyKey(cb.getTargetType(), cb.getTargetId());
-                    if (Integer.valueOf(1).equals(cb.getEnabled())) cbs.put(k, cb); else cbs.remove(k);
+                    // Keep enabled=0 rows in snapshot so OrthogonalResilienceManager treats them as explicitly disabled!
+                    cbs.put(k, cb);
                 }
                 builder.circuitBreakerPolicies(Collections.unmodifiableMap(cbs));
             }

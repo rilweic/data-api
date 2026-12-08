@@ -3,6 +3,7 @@ package com.dataapi.dataplane.config;
 import com.dataapi.common.auth.JwtCredentialTokenService;
 import com.dataapi.common.crypto.AesGcmCryptoService;
 import com.dataapi.common.masking.MaskingService;
+import com.dataapi.common.validation.ParamSchemaValidator;
 import com.dataapi.dataplane.sync.ContiguousWatermarkSyncManager;
 import com.dataapi.datasource.executor.ElasticsearchQueryExecutor;
 import com.dataapi.datasource.executor.MySqlQueryExecutor;
@@ -40,6 +41,11 @@ public class DataPlaneConfig {
     @Bean
     public MaskingService maskingService() {
         return new MaskingService();
+    }
+
+    @Bean
+    public ParamSchemaValidator paramSchemaValidator(ObjectMapper objectMapper) {
+        return new ParamSchemaValidator(objectMapper);
     }
 
     @Bean

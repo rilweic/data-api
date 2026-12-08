@@ -72,6 +72,9 @@ export interface ApiVersionItem {
   referencedDatasets: string
   wizardConfig?: string
   queryTemplate?: string
+  paramSchema?: string
+  guardrailConfig?: string
+  cacheConfig?: string
   maskingRules?: string
   cacheEpoch: number
   publishedAt?: string

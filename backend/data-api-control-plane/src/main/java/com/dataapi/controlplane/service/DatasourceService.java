@@ -13,6 +13,7 @@ import com.dataapi.domain.entity.PhysicalEndpoint;
 import com.dataapi.domain.mapper.ApiVersionMapper;
 import com.dataapi.domain.mapper.DatasourceMapper;
 import com.dataapi.domain.mapper.PhysicalEndpointMapper;
+import com.dataapi.governance.concurrency.PhysicalConcurrencyLeaseManager;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -35,6 +36,7 @@ public class DatasourceService {
     private final ApiVersionMapper apiVersionMapper;
     private final AesGcmCryptoService cryptoService;
     private final TransactionalSyncPublisher syncPublisher;
+    private final PhysicalConcurrencyLeaseManager concurrencyLeaseManager;
     private final ObjectMapper objectMapper;
 
     @Value("${data-api.security.aes-key-version:v1}")
@@ -101,7 +103,8 @@ public class DatasourceService {
                                    String newRawPassword,
                                    List<String> newAllowedDatasets,
                                    BudgetConfig newBudgetConfig) {
-        DatasourceEntity existing = datasourceMapper.selectById(datasourceId);
+        // Lock the Datasource row FOR UPDATE to serialize against concurrent DataApiService.publishVersion()
+        DatasourceEntity existing = datasourceMapper.selectByIdForUpdate(datasourceId);
         if (existing == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Datasource not found: " + datasourceId);
         }
@@ -131,6 +134,10 @@ public class DatasourceService {
                             "Cannot expand allowed_datasets ('" + candidate + "') on a Datasource referenced by active API Versions; create a new Datasource and publish a new API Version");
                 }
             }
+        } else if (newEndpointConfig != null) {
+            // Draft Datasource changed endpoint -> re-bind physicalEndpointId atomically inside the same transaction!
+            PhysicalEndpoint rebound = findOrCreatePhysicalEndpoint(existing.getType(), newEndpointConfig, existing.getCreatedBy());
+            existing.setPhysicalEndpointId(rebound.getId());
         }
 
         boolean narrowed = !nextAllowed.containsAll(oldAllowed);
@@ -180,6 +187,7 @@ public class DatasourceService {
         created.setStatus("ENABLED");
         created.setCreatedBy(operatorId);
         physicalEndpointMapper.insert(created);
+        concurrencyLeaseManager.seedFreshEndpointEpochIfAbsent(created.getId());
         syncPublisher.recordAndSchedulePublish("PHYSICAL_ENDPOINT", created.getId(), "UPSERT");
         return created;
     }

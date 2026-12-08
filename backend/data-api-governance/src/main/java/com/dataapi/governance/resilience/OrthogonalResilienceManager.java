@@ -34,19 +34,28 @@ public class OrthogonalResilienceManager {
                          Long apiId,
                          CircuitBreakerPolicy apiPolicy,
                          Supplier<T> originSupplier) {
+        boolean dsExplicitlyDisabled = dsPolicy != null && Integer.valueOf(0).equals(dsPolicy.getEnabled());
+        boolean apiExplicitlyDisabled = apiPolicy != null && Integer.valueOf(0).equals(apiPolicy.getEnabled());
+
+        Supplier<T> innerDecorated;
+        if (apiExplicitlyDisabled) {
+            innerDecorated = originSupplier;
+        } else {
+            CircuitBreaker apiBreaker = getOrCreateApiBreaker(apiId, apiPolicy);
+            innerDecorated = () -> {
+                try {
+                    return apiBreaker.executeSupplier(originSupplier);
+                } catch (CallNotPermittedException e) {
+                    throw new BusinessException(ErrorCode.API_CIRCUIT_OPEN,
+                            "Data API circuit breaker is OPEN for apiId=" + apiId, e);
+                }
+            };
+        }
+
+        if (dsExplicitlyDisabled) {
+            return innerDecorated.get();
+        }
         CircuitBreaker dsBreaker = getOrCreateDatasourceBreaker(datasourceId, dsPolicy);
-        CircuitBreaker apiBreaker = getOrCreateApiBreaker(apiId, apiPolicy);
-
-        // Outer: Datasource breaker -> Inner: Data API breaker
-        Supplier<T> innerDecorated = () -> {
-            try {
-                return apiBreaker.executeSupplier(originSupplier);
-            } catch (CallNotPermittedException e) {
-                throw new BusinessException(ErrorCode.API_CIRCUIT_OPEN,
-                        "Data API circuit breaker is OPEN for apiId=" + apiId, e);
-            }
-        };
-
         try {
             return dsBreaker.executeSupplier(innerDecorated);
         } catch (CallNotPermittedException e) {

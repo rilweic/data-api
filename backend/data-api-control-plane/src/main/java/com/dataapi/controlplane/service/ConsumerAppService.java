@@ -52,6 +52,12 @@ public class ConsumerAppService {
         return consumerAppMapper.selectList(new LambdaQueryWrapper<ConsumerApp>().orderByDesc(ConsumerApp::getId));
     }
 
+    public List<ConsumerApp> listAppsByOwner(Long ownerUserId) {
+        return consumerAppMapper.selectList(new LambdaQueryWrapper<ConsumerApp>()
+                .eq(ConsumerApp::getOwnerUserId, ownerUserId)
+                .orderByDesc(ConsumerApp::getId));
+    }
+
     public List<AppCredential> listCredentials(Long appId) {
         List<AppCredential> list = credentialMapper.selectList(
                 new LambdaQueryWrapper<AppCredential>().eq(AppCredential::getAppId, appId).orderByDesc(AppCredential::getId));
