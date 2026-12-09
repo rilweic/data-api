@@ -31,9 +31,17 @@ class SqlSecurityAuditorTest {
     }
 
     @Test
-    void rejectsCrossDatabasePrefix() {
+    void allowsExactWhitelistedCrossSchemaJoinOnSameDatasource() {
+        Set<String> tables = auditor.auditAndExtractTables(
+                "SELECT o.id, c.name FROM sales.orders o JOIN crm.customers c ON o.customer_id = c.id",
+                Set.of("sales.orders", "crm.customers"));
+        assertThat(tables).containsExactlyInAnyOrder("sales.orders", "crm.customers");
+    }
+
+    @Test
+    void rejectsQualifiedTableWithoutExactQualifiedGrant() {
         assertThatThrownBy(() -> auditor.auditAndExtractTables(
-                "SELECT * FROM other_db.orders", Set.of("orders")))
+                "SELECT * FROM other_db.orders", Set.of("orders", "sales.orders")))
                 .isInstanceOf(BusinessException.class)
                 .extracting(e -> ((BusinessException) e).getErrorCode())
                 .isEqualTo(ErrorCode.DATASET_NOT_ALLOWED);

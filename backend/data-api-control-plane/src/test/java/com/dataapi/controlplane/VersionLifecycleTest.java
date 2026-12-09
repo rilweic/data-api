@@ -6,6 +6,7 @@ import com.dataapi.controlplane.service.AccessLogPartitionMaintenance;
 import com.dataapi.controlplane.service.ConsumerAppService;
 import com.dataapi.controlplane.service.DataApiService;
 import com.dataapi.controlplane.service.DatasourceService;
+import com.dataapi.controlplane.service.SchemaDriftService;
 import com.dataapi.controlplane.service.SubscriptionService;
 import com.dataapi.datasource.model.DatasourceModels.BudgetConfig;
 import com.dataapi.datasource.model.DatasourceModels.EndpointConfig;
@@ -39,6 +40,7 @@ class VersionLifecycleTest {
     @Autowired private DatasourceService datasourceService;
     @Autowired private ConsumerAppService consumerAppService;
     @Autowired private SubscriptionService subscriptionService;
+    @Autowired private SchemaDriftService schemaDriftService;
     @Autowired private AccessLogPartitionMaintenance partitionMaintenance;
     @Autowired private JdbcTemplate jdbcTemplate;
 
@@ -158,6 +160,98 @@ class VersionLifecycleTest {
         assertThat(matched).hasSize(1);
         assertThat(matched.get(0).get("name")).isEqualTo(canonical);
         assertThat(((Number) matched.get(0).get("count")).longValue()).isEqualTo(1L);
+    }
+
+    @Test
+    void sameInstanceCrossDatabaseJoinUsesExactQualifiedWhitelist() {
+        jdbcTemplate.execute("CREATE DATABASE IF NOT EXISTS data_api_join_aux");
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS join_orders_probe (id BIGINT PRIMARY KEY, customer_id BIGINT, status VARCHAR(16))");
+        jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS data_api_join_aux.join_customers_probe (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+        jdbcTemplate.execute("TRUNCATE TABLE join_orders_probe");
+        jdbcTemplate.execute("TRUNCATE TABLE data_api_join_aux.join_customers_probe");
+        jdbcTemplate.update("INSERT INTO join_orders_probe (id, customer_id, status) VALUES (1, 7, 'PAID')");
+        jdbcTemplate.update("INSERT INTO data_api_join_aux.join_customers_probe (id, name) VALUES (7, 'Cross Schema Customer')");
+
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        DatasourceEntity datasource = datasourceService.create(1L, "cross_schema_ds_" + suffix, "Cross Schema DS", "MYSQL",
+                EndpointConfig.builder().host("127.0.0.1").port(13306).database("data_api_platform").build(),
+                "root", "root", List.of("join_orders_probe", "data_api_join_aux.join_customers_probe"), new BudgetConfig(), 1L);
+        DataApi api = dataApiService.createApi(1L, "cross_schema_api_" + suffix, "Cross Schema API", "",
+                "GET", "/cross-schema-" + suffix, "RESTRICTED", 1L);
+        ApiVersion version = dataApiService.createDraftVersion(api.getId(), datasource.getId(), "v1", "TEMPLATE",
+                "join_orders_probe", null,
+                "SELECT o.id, c.name AS customerName FROM join_orders_probe o " +
+                        "JOIN data_api_join_aux.join_customers_probe c ON o.customer_id = c.id WHERE o.status = #{status}",
+                null, null, null, null, null, 1L);
+
+        DataApiService.DryRunResponse dryRun = dataApiService.dryRun(version.getId(), Map.of("status", "PAID"));
+        assertThat(dryRun.getRows()).hasSize(1);
+        assertThat(dryRun.getRows().get(0).get("customerName")).isEqualTo("Cross Schema Customer");
+        ApiVersion published = dataApiService.publishVersion(version.getId(), 1L);
+        assertThat(published.getReferencedDatasets()).contains("data_api_join_aux.join_customers_probe");
+        assertThat(schemaDriftService.syncAndDetectDrift(datasource.getId()).getSyncedDatasets()).isEqualTo(2);
+    }
+
+    @Test
+    void mysqlMetadataDiscoveryListsDatabasesAndDatasetsOverHttp() {
+        ResponseEntity<Map> login = restTemplate.postForEntity("/console-api/auth/login",
+                Map.of("username", "admin", "password", "test-admin-password-123"), Map.class);
+        String token = (String) ((Map<String, Object>) login.getBody().get("data")).get("token");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        Map<String, Object> request = Map.of(
+                "workspaceId", 1L,
+                "endpointConfig", Map.of("host", "127.0.0.1", "port", 13306, "database", "data_api_platform"),
+                "username", "root",
+                "password", "root");
+        ResponseEntity<Map> response = restTemplate.exchange("/console-api/v1/datasources/discover-mysql",
+                HttpMethod.POST, new HttpEntity<>(request, headers), Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> data = (Map<String, Object>) response.getBody().get("data");
+        assertThat((List<String>) data.get("databases")).contains("data_api_platform");
+        List<Map<String, Object>> datasets = (List<Map<String, Object>>) data.get("datasets");
+        assertThat(datasets).anySatisfy(dataset -> {
+            assertThat(dataset.get("datasetName")).isEqualTo("workspace");
+            assertThat(dataset.get("datasetType")).isEqualTo("TABLE");
+        });
+
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        DatasourceEntity saved = datasourceService.create(1L, "discovery_guard_" + suffix, "Discovery Guard", "MYSQL",
+                EndpointConfig.builder().host("127.0.0.1").port(13306).database("data_api_platform").build(),
+                "root", "root", List.of("workspace"), new BudgetConfig(), 1L);
+        Map<String, Object> storedCredentialRequest = Map.of(
+                "datasourceId", saved.getId(),
+                "endpointConfig", Map.of("database", "data_api_platform"));
+        ResponseEntity<Map> storedCredentialResponse = restTemplate.exchange(
+                "/console-api/v1/datasources/discover-mysql", HttpMethod.POST,
+                new HttpEntity<>(storedCredentialRequest, headers), Map.class);
+        assertThat(storedCredentialResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        Map<String, Object> overrideRequest = Map.of(
+                "datasourceId", saved.getId(),
+                "endpointConfig", Map.of("host", "evil.example.com", "port", 13306, "database", "data_api_platform"));
+        ResponseEntity<Map> overrideResponse = restTemplate.exchange(
+                "/console-api/v1/datasources/discover-mysql", HttpMethod.POST,
+                new HttpEntity<>(overrideRequest, headers), Map.class);
+        assertThat(overrideResponse.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void rejectsCrossSchemaReferenceOutsideDatasourceWhitelist() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        DatasourceEntity datasource = datasourceService.create(1L, "restricted_join_ds_" + suffix,
+                "Restricted Join DS", "MYSQL",
+                EndpointConfig.builder().host("127.0.0.1").port(13306).database("data_api_platform").build(),
+                "root", "root", List.of("join_orders_probe"), new BudgetConfig(), 1L);
+        DataApi api = dataApiService.createApi(1L, "restricted_join_api_" + suffix, "Restricted Join API", "",
+                "GET", "/restricted-join-" + suffix, "RESTRICTED", 1L);
+
+        assertThatThrownBy(() -> dataApiService.createDraftVersion(api.getId(), datasource.getId(), "v1", "TEMPLATE",
+                "join_orders_probe", null,
+                "SELECT c.id FROM data_api_join_aux.join_customers_probe c", null, null, null, null, null, 1L))
+                .isInstanceOf(BusinessException.class)
+                .extracting(error -> ((BusinessException) error).getErrorCode())
+                .isEqualTo(ErrorCode.DATASET_NOT_ALLOWED);
     }
 
     @Test

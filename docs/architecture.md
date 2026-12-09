@@ -73,7 +73,7 @@ flowchart TB
 | 运行时与框架 | **Java 17 + Spring Boot 3.4.x + Spring MVC** | 企业级稳定基线，与 JDBC/Resilience4j 无缝契合 |
 | 元数据 ORM 与迁移 | **MyBatis-Plus + Flyway** | 平台元数据库 CRUD 与版本化表结构迁移 |
 | 动态 SQL 模板引擎 | **MyBatis `XMLLanguageDriver` + `SqlTemplateGuard` 白名单校验** | 仅允许 `<if>` / `<choose>` / `<where>` / `<trim>` / `<foreach>` 等只读标签（不允许 `<sql>` / `<include>`，独立 MyBatis 无法解析）；解析后校验 `test` / `collection` 表达式子集与解码后的文本、属性值，拒绝 `@`、`new`、`<bind>`、`${}` 与非白名单方法调用；发布审计枚举 `<choose>` 全部分支，阻断 OGNL 执行与审计遗漏 |
-| SQL 安全审计与表白名单 | **JSqlParser** | AST 级校验单条 `SELECT`、提取全部物理表名核对白名单、拦截危险函数与跨库访问、注入安全 `LIMIT` |
+| SQL 安全审计与表白名单 | **JSqlParser** | AST 级校验单条 `SELECT`、提取全部物理表名核对白名单、允许同一 Physical Endpoint 内精确授权的 `schema.table`、拦截未授权跨库与危险函数、注入安全 `LIMIT` |
 | MySQL 连接池 | **HikariCP**（独立池 + 物理实例级并发硬顶约束） | 独立连接/查询超时、平滑重建与延迟回收 |
 | ES 接入客户端 | **Elasticsearch Low-Level `RestClient`** | 直接执行原生 JSON DSL、读取 Mapping 与执行 `_tasks` 取消/确认，兼容 ES 7.10+ 与 8.x |
 | 分布式限流、配额与并发槽 | **Bucket4j (`bucket4j-redis`) + Redisson** | 原子 Redis+Lua 令牌桶、`{subId}` 同槽原子日+月预占/幂等退还、带 Watchdog 续期分布式并发租约 |
@@ -164,6 +164,7 @@ erDiagram
   - `policy_epoch` (`BIGINT`：每次收紧 `allowed_datasets` 时原子递增，驱动关联缓存即时失效)
   - `status` (`ENABLED` / `DISABLED`), `last_health_check_at`, `last_health_status`
   - > **数据源数据范围冻结约束**：一旦某 `Datasource` 被任意处于 `PUBLISHED`、`DEPRECATED` 或仍可恢复上线的 `OFFLINE` 状态的 `API Version` 引用，**严禁原地修改 `physical_endpoint_id`、目标数据库名（`endpoint_config.database`）或扩大 `allowed_datasets` 白名单**！仅允许原地轮换凭证密码、调整连接池/超时参数，以及**收紧** `allowed_datasets`（收紧时递增 `policy_epoch` 并令 L1/L2/陈旧缓存全部立即失效）。如需切换物理实例、切换库或扩大授权范围，必须创建新的 `Datasource` 并发布新 `API Version` 重新审批订阅。
+  - 控制台通过独立短连接发现当前只读账号可见的 MySQL Database 与 Dataset，支持默认库选择、独立 Dataset 来源库、多选和正则筛选；默认库表保存为 `table`，其他库表保存为 `schema.table`。对已保存的 Datasource，发现接口只允许在已存 Host/端口上切换 Schema，连接凭据始终取自库中配置，不接受客户端 JDBC 参数，库名与 Host 做格式校验；发现接口按用户做单节点限流（每分钟 20 次）、限制节点并发连接（4 个）并记录审计日志，元数据采集使用批量 `INFORMATION_SCHEMA` 查询避免按 Schema 的 N+1，前端正则筛选限制长度并拒绝嵌套量词。MySQL TEMPLATE 可在同一 Physical Endpoint 内 JOIN 精确授权的多个 Database，缓存前校验与 Schema Drift 使用同一限定名（大小写不敏感）；未授权跨库、系统 Schema 和跨实例 JOIN 仍禁止。WIZARD 模式仍只支持默认库单表，跨库查询必须使用 TEMPLATE。
 - **`dataset_metadata`**：
   - `id`, `datasource_id`, `dataset_name`, `dataset_type` (`TABLE` / `VIEW` / `INDEX` / `ALIAS`)
   - `schema_snapshot` (`JSON`), `schema_hash` (`VARCHAR(64)` SHA-256), `synced_at`
@@ -379,7 +380,7 @@ flowchart LR
 
 | 阶段 | 核心交付物 | 关键验收用例（含故障注入与并发演练） |
 | :--- | :--- | :--- |
-| **M1：工程底座与核心查询闭环** | Maven 多模块骨架 + Flyway 建表 + Docker Compose（MySQL 8 / Redis 7 / ES 8）+ `Physical Endpoint` & `Datasource`（发布后冻结库范围、收紧白名单触发 `policyEpoch` 缓存失效、AES 加密、表白名单、HikariCP / ES RestClient）+ `Data API` / `API Version`（冻结路由、版本绑定数据源、Orange + JSqlParser + ES DSL）+ 事务行锁 `metadata_sync_sequence`/`metadata_change_log` 热同步 + **一致性快照冷启动**与租约探针 | 1) MySQL/ES 发布 v1 API 成功查出脱敏数据，越权表/跨库前缀被 AST 拦截；<br>2) **已发布引用中的 Datasource 禁止原地切库或扩大白名单；收紧白名单后 L1/L2/陈旧缓存立即失效且缓存前拦截生效**；<br>3) **事务回滚、并发提交、人工丢弃 Pub/Sub 通知**场景下水位线绝不卡死且完整补齐；<br>4) **扩容冷启动期间同步吊销凭证，新节点置 Ready 接流时旧凭证已失效**；<br>5) MetaDB 失联超 60s，节点 Readiness 翻红并 `503` 拒单 |
+| **M1：工程底座与核心查询闭环** | Maven 多模块骨架 + Flyway 建表 + Docker Compose（MySQL 8 / Redis 7 / ES 8）+ `Physical Endpoint` & `Datasource`（发布后冻结库范围、收紧白名单触发 `policyEpoch` 缓存失效、AES 加密、表白名单、HikariCP / ES RestClient）+ `Data API` / `API Version`（冻结路由、版本绑定数据源、Orange + JSqlParser + ES DSL）+ 事务行锁 `metadata_sync_sequence`/`metadata_change_log` 热同步 + **一致性快照冷启动**与租约探针 | 1) MySQL/ES 发布 v1 API 成功查出脱敏数据，越权表和未授权 `schema.table` 被 AST 拦截，同实例精确授权跨库 JOIN 可执行；<br>2) **已发布引用中的 Datasource 禁止原地切库或扩大白名单；收紧白名单后 L1/L2/陈旧缓存立即失效且缓存前拦截生效**；<br>3) **事务回滚、并发提交、人工丢弃 Pub/Sub 通知**场景下水位线绝不卡死且完整补齐；<br>4) **扩容冷启动期间同步吊销凭证，新节点置 Ready 接流时旧凭证已失效**；<br>5) MetaDB 失联超 60s，节点 Readiness 翻红并 `503` 拒单 |
 | **M2：版本级鉴权、同槽配额与正交熔断** | `Consumer App` + `App Credential`（HMAC 600s Nonce + 含 `credId` 的 Bearer JWT）+ 版本级 `Subscription` 审批 + 五层 `Bucket4j` QPS 限流 + **`{subId}` 同槽 Redis Cluster 兼容单 Lua 日+月预占/幂等退还** + 正交两级 `Resilience4j` 熔断 + **Watchdog 续期/源端终止确认/Redis 恢复排空隔离**并发租约 + L1/L2 响应缓存 | 1) 切库或发 v2 新字段，v1 订阅不自动覆盖 v2；<br>2) **吊销凭证前签发的 JWT 在吊销 SLA 内失效**；<br>3) 时钟超前 `+299s` 的 HMAC 请求在近 600s 内重放均被拦截；<br>4) **报表 API 持续慢（超慢调用阈值）但成功返回，同库点查 API 始终正常，Datasource 熔断器保持 CLOSED**；<br>5) **Redis Cluster 模式下日+月预占与退还单 Lua 无 CROSSSLOT 报错**，429/504/静态降级不扣配额且退还幂等；<br>6) **构造慢查询活过初始租约 TTL（Watchdog 续期不提前释放），模拟 Redis 宕机与重启恢复：故障期拒绝新查源（L1 缓存与静态兜底可服务），恢复后排空隔离至旧查询确认结束或达源端执行上限，全过程物理并发严格 <= 40** |
 | **M3：可观测性、Schema 巡检与 OpenAPI** | Micrometer + Prometheus + Redis 分钟级指标 + 异步批量 MySQL 分区 `Access Log` + Schema Drift 巡检 + OpenAPI 3.0 导出与受控脱敏 Dry-Run | 1) 大盘实时呈现指标，按 `requestId` 检索分区审计日志；<br>2) 表删列自动触发 API Drift 告警且不改线上版本；<br>3) Dry-Run 零明文泄漏且受物理库 Dry-Run 子并发天花板约束 |
 | **M4：统一前端与集成联调** | `pnpm` Monorepo（`packages/shared` + 单一 `apps/console`）按身份组合管理与门户菜单 + 端到端集成测试与故障回归 | 研发在同一站点完成全流程配置治理；业务方使用同一次登录自助申请版本订阅、换钥、查文档并成功调用 |

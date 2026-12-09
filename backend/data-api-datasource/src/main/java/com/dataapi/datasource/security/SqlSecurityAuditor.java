@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 
 /**
  * JSqlParser AST auditor enforcing strict read-only SELECT invariants,
- * dataset whitelist checks, cross-schema blocking, and dangerous function blocking (ADR-0002).
+ * exact table / schema.table whitelist checks, system-schema blocking, and dangerous function blocking (ADR-0002).
  */
 public class SqlSecurityAuditor {
 
@@ -76,17 +76,21 @@ public class SqlSecurityAuditor {
             @Override
             public <S> Void visit(Table table, S context) {
                 String schema = table.getSchemaName();
+                String tableName = table.getName() != null ? stripQuotes(table.getName()) : null;
                 if (schema != null && !schema.isBlank()) {
-                    String normalizedSchema = stripQuotes(schema).toLowerCase(Locale.ROOT);
+                    String cleanSchema = stripQuotes(schema);
+                    String normalizedSchema = cleanSchema.toLowerCase(Locale.ROOT);
                     if (BLOCKED_SCHEMAS.contains(normalizedSchema)) {
                         throw new BusinessException(ErrorCode.SQL_SECURITY_VIOLATION,
                                 "Access to system schema is forbidden: " + normalizedSchema);
                     }
-                    throw new BusinessException(ErrorCode.DATASET_NOT_ALLOWED,
-                            "Cross-database table prefix is forbidden: " + schema + "." + table.getName());
-                }
-                if (table.getName() != null) {
-                    referencedTables.add(stripQuotes(table.getName()));
+                    if (cleanSchema.contains(".")) {
+                        throw new BusinessException(ErrorCode.SQL_SECURITY_VIOLATION,
+                                "Only schema.table qualifiers are permitted");
+                    }
+                    if (tableName != null) referencedTables.add(cleanSchema + "." + tableName);
+                } else if (tableName != null) {
+                    referencedTables.add(tableName);
                 }
                 return super.visit(table, context);
             }

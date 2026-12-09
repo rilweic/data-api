@@ -122,6 +122,11 @@ class SecurityAndGovernanceHardeningTest {
                 "/console-api/v1/consumer-apps?workspaceId=1", HttpMethod.GET,
                 new HttpEntity<>(bobConsoleHeaders), Map.class);
         assertThat(crossWorkspaceApps.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        ResponseEntity<Map> crossWorkspaceDiscovery = restTemplate.exchange(
+                "/console-api/v1/datasources/discover-mysql", HttpMethod.POST,
+                new HttpEntity<>(Map.of("workspaceId", 1, "endpointConfig", Map.of("host", "127.0.0.1"),
+                        "username", "root", "password", "root"), bobConsoleHeaders), Map.class);
+        assertThat(crossWorkspaceDiscovery.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
 
         // Bob also CANNOT issue credentials for admin's app (403)
         ResponseEntity<Map> hijackCred = restTemplate.exchange(

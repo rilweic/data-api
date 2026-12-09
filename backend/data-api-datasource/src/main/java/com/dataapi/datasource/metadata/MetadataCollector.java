@@ -55,61 +55,159 @@ public class MetadataCollector {
     }
 
     public List<DiscoveredDataset> collectMySql(DataSource dataSource, String databaseName, Set<String> filterDatasets) {
-        Map<String, String> tableTypes = new LinkedHashMap<>();
-        Map<String, List<ColumnInfo>> columnsByTable = new LinkedHashMap<>();
+        Map<String, Set<String>> filtersBySchema = new LinkedHashMap<>();
+        if (filterDatasets == null || filterDatasets.isEmpty()) {
+            if (databaseName == null || databaseName.isBlank()) {
+                return List.of();
+            }
+            filtersBySchema.put(databaseName, null);
+        } else {
+            for (String grant : filterDatasets) {
+                String normalizedGrant = grant == null ? "" : grant.trim();
+                int separator = normalizedGrant.indexOf('.');
+                String schema = separator > 0
+                        ? unquote(normalizedGrant.substring(0, separator))
+                        : unquote(databaseName);
+                String table = unquote(separator > 0 ? normalizedGrant.substring(separator + 1) : normalizedGrant);
+                if (schema == null || schema.isBlank() || table == null || table.isBlank()) continue;
+                filtersBySchema.computeIfAbsent(schema, ignored -> new LinkedHashSet<>()).add(normalizedGrant);
+            }
+        }
+        if (filtersBySchema.isEmpty()) {
+            return List.of();
+        }
 
+        List<String> schemas = new ArrayList<>(filtersBySchema.keySet());
         try (Connection conn = dataSource.getConnection()) {
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME")) {
-                ps.setString(1, databaseName);
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        String tbl = rs.getString("TABLE_NAME");
-                        if (filterDatasets != null && !filterDatasets.isEmpty()
-                                && filterDatasets.stream().noneMatch(a -> a.equalsIgnoreCase(tbl))) {
-                            continue;
-                        }
-                        String rawType = rs.getString("TABLE_TYPE");
-                        tableTypes.put(tbl, rawType != null && rawType.contains("VIEW") ? "VIEW" : "TABLE");
-                        columnsByTable.put(tbl, new ArrayList<>());
-                    }
-                }
-            }
-
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_COMMENT " +
-                            "FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION")) {
-                ps.setString(1, databaseName);
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        String tbl = rs.getString("TABLE_NAME");
-                        List<ColumnInfo> cols = columnsByTable.get(tbl);
-                        if (cols == null) continue;
-                        cols.add(ColumnInfo.builder()
-                                .name(rs.getString("COLUMN_NAME"))
-                                .dataType(rs.getString("DATA_TYPE"))
-                                .nullable("YES".equalsIgnoreCase(rs.getString("IS_NULLABLE")))
-                                .comment(rs.getString("COLUMN_COMMENT"))
-                                .build());
-                    }
-                }
-            }
+            return collectMySqlSchemas(conn, databaseName, schemas, filtersBySchema);
         } catch (Exception e) {
             throw new IllegalStateException("Failed to collect MySQL metadata for db=" + databaseName, e);
         }
+    }
 
-        List<DiscoveredDataset> result = new ArrayList<>();
-        for (Map.Entry<String, List<ColumnInfo>> entry : columnsByTable.entrySet()) {
-            String json = toJson(entry.getValue());
+    /**
+     * Collects every requested schema with two INFORMATION_SCHEMA queries instead of two per schema.
+     */
+    private List<DiscoveredDataset> collectMySqlSchemas(Connection conn, String defaultDatabase,
+                                                        List<String> schemas,
+                                                        Map<String, Set<String>> filtersBySchema) throws Exception {
+        String placeholders = String.join(", ", Collections.nCopies(schemas.size(), "?"));
+        Map<String, String> tableTypes = new LinkedHashMap<>();
+        Map<String, List<ColumnInfo>> columnsByTable = new LinkedHashMap<>();
+        List<String[]> tables = new ArrayList<>();
+
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES "
+                        + "WHERE TABLE_SCHEMA IN (" + placeholders + ") ORDER BY TABLE_SCHEMA, TABLE_NAME")) {
+            bindSchemas(ps, schemas);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String schema = rs.getString("TABLE_SCHEMA");
+                    String table = rs.getString("TABLE_NAME");
+                    Set<String> filters = filtersFor(filtersBySchema, schema);
+                    if (filters != null && !filters.isEmpty()
+                            && filters.stream().noneMatch(grant -> matchesDatasetFilter(grant, table))) {
+                        continue;
+                    }
+                    String key = tableKey(schema, table);
+                    String rawType = rs.getString("TABLE_TYPE");
+                    tableTypes.put(key, rawType != null && rawType.contains("VIEW") ? "VIEW" : "TABLE");
+                    columnsByTable.put(key, new ArrayList<>());
+                    tables.add(new String[]{schema, table});
+                }
+            }
+        }
+        if (tables.isEmpty()) {
+            return List.of();
+        }
+
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_COMMENT "
+                        + "FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA IN (" + placeholders + ") "
+                        + "ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION")) {
+            bindSchemas(ps, schemas);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    List<ColumnInfo> cols = columnsByTable.get(
+                            tableKey(rs.getString("TABLE_SCHEMA"), rs.getString("TABLE_NAME")));
+                    if (cols == null) continue;
+                    cols.add(ColumnInfo.builder()
+                            .name(rs.getString("COLUMN_NAME"))
+                            .dataType(rs.getString("DATA_TYPE"))
+                            .nullable("YES".equalsIgnoreCase(rs.getString("IS_NULLABLE")))
+                            .comment(rs.getString("COLUMN_COMMENT"))
+                            .build());
+                }
+            }
+        }
+
+        List<DiscoveredDataset> result = new ArrayList<>(tables.size());
+        for (String[] table : tables) {
+            String schema = table[0];
+            String tableName = table[1];
+            String key = tableKey(schema, tableName);
+            List<ColumnInfo> columns = columnsByTable.get(key);
+            String json = toJson(columns);
             result.add(DiscoveredDataset.builder()
-                    .datasetName(entry.getKey())
-                    .datasetType(tableTypes.getOrDefault(entry.getKey(), "TABLE"))
-                    .columns(entry.getValue())
+                    .datasetName(datasetName(schema, tableName, defaultDatabase,
+                            filtersFor(filtersBySchema, schema)))
+                    .datasetType(tableTypes.getOrDefault(key, "TABLE"))
+                    .columns(columns)
                     .schemaSnapshotJson(json)
                     .schemaHash(HmacAuthUtil.sha256Hex(json.getBytes(StandardCharsets.UTF_8)))
                     .build());
         }
         return result;
+    }
+
+    private static void bindSchemas(PreparedStatement ps, List<String> schemas) throws Exception {
+        for (int i = 0; i < schemas.size(); i++) {
+            ps.setString(i + 1, schemas.get(i));
+        }
+    }
+
+    private static String tableKey(String schema, String table) {
+        return schema.length() + ":" + schema + ":" + table;
+    }
+
+    private static Set<String> filtersFor(Map<String, Set<String>> filtersBySchema, String schema) {
+        Set<String> filters = filtersBySchema.get(schema);
+        if (filters != null) return filters;
+        for (Map.Entry<String, Set<String>> entry : filtersBySchema.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(schema)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static String datasetName(String schema, String table, String defaultDatabase, Set<String> filters) {
+        boolean defaultSchema = schema != null && defaultDatabase != null && schema.equalsIgnoreCase(defaultDatabase);
+        boolean unqualified = defaultSchema && (filters == null || filters.isEmpty()
+                || filters.stream().anyMatch(item -> {
+                    String candidate = item == null ? "" : item.trim();
+                    return !candidate.contains(".") && unquote(candidate).equalsIgnoreCase(table);
+                }));
+        return unqualified ? table : schema + "." + table;
+    }
+
+    private boolean matchesDatasetFilter(String grant, String table) {
+        int separator = grant.indexOf('.');
+        String dataset = separator > 0 ? grant.substring(separator + 1) : grant;
+        return unquote(dataset).equalsIgnoreCase(table);
+    }
+
+    private static String unquote(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        if (trimmed.length() >= 2) {
+            char first = trimmed.charAt(0);
+            char last = trimmed.charAt(trimmed.length() - 1);
+            if ((first == '`' && last == '`') || (first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                return trimmed.substring(1, trimmed.length() - 1).trim();
+            }
+        }
+        return trimmed;
     }
 
     public List<DiscoveredDataset> collectElasticsearch(RestClient restClient, Set<String> filterIndices) {

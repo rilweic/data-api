@@ -9,8 +9,12 @@ import { useSessionStore } from '@/stores/session'
 
 const session = useSessionStore()
 const list = ref<DatasourceItem[]>([])
-const datasets = ref<{ id: number; datasetName: string; datasetType: string }[]>([])
-const selectedDatasetToAdd = ref('')
+const datasets = ref<{ id?: number; datasetName: string; datasetType: string }[]>([])
+const selectedDatasetsToAdd = ref<string[]>([])
+const databaseOptions = ref<string[]>([])
+const discoveryDatabase = ref('')
+const datasetPattern = ref('')
+const discovering = ref(false)
 const dirty = ref(false)
 const restoring = ref(false)
 const loading = ref(false)
@@ -48,6 +52,31 @@ const filteredList = computed(() => {
 })
 
 const selectedDatasource = computed(() => list.value.find((d) => d.id === selectedId.value) || null)
+const REGEX_MAX_LENGTH = 80
+const UNSAFE_REGEX_QUANTIFIER = /\([^()]*[*+][^()]*\)\s*[*+{]|\([^()]*\{\d+(,\d*)?\}[^()]*\)\s*[*+{]/
+
+function regexSafetyError(pattern: string): string {
+  if (pattern.length > REGEX_MAX_LENGTH) return `正则长度不能超过 ${REGEX_MAX_LENGTH} 个字符`
+  if (UNSAFE_REGEX_QUANTIFIER.test(pattern)) return '正则包含嵌套量词，可能造成页面卡顿，请改写'
+  return ''
+}
+
+const datasetNameFilter = computed(() => {
+  const pattern = datasetPattern.value.trim()
+  if (!pattern) return { regex: null as RegExp | null, error: '' }
+  const safetyError = regexSafetyError(pattern)
+  if (safetyError) return { regex: null as RegExp | null, error: safetyError }
+  try {
+    return { regex: new RegExp(pattern, 'i'), error: '' }
+  } catch {
+    return { regex: null as RegExp | null, error: '正则表达式无效，请检查括号、转义和量词' }
+  }
+})
+const filteredDatasets = computed(() => {
+  if (datasetNameFilter.value.error) return []
+  if (!datasetNameFilter.value.regex) return datasets.value
+  return datasets.value.filter((dataset) => datasetNameFilter.value.regex!.test(dataset.datasetName))
+})
 
 function parseJsonSafe<T>(raw: string | undefined, fallback: T): T {
   if (!raw) return fallback
@@ -87,6 +116,10 @@ async function resetToCreate() {
   form.allowedDatasets = []
   form.clusterMaxConcurrent = 20
   newDatasetInput.value = ''
+  selectedDatasetsToAdd.value = []
+  databaseOptions.value = []
+  discoveryDatabase.value = ''
+  datasetPattern.value = ''
   form.workspaceId = session.currentWorkspaceId || 1
   datasets.value = []
   dirty.value = false
@@ -119,31 +152,81 @@ async function selectDatasource(ds: DatasourceItem) {
   const budget = parseJsonSafe<{ clusterMaxConcurrent?: number }>(ds.budgetConfig, {})
   form.clusterMaxConcurrent = budget.clusterMaxConcurrent || 20
   newDatasetInput.value = ''
+  selectedDatasetsToAdd.value = []
+  databaseOptions.value = []
+  discoveryDatabase.value = form.database
+  datasetPattern.value = ''
+  datasets.value = []
   dirty.value = false
   await loadDatasets(ds.id)
   await nextTick()
   restoring.value = false
 }
 
-function addDatasetTag() {
-  const items = newDatasetInput.value
-    .split(/[,，\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+function addDatasets(items: string[]) {
   for (const item of items) {
-    if (!form.allowedDatasets.includes(item)) {
-      form.allowedDatasets.push(item)
+    const normalized = item.trim()
+    if (normalized && !form.allowedDatasets.includes(normalized)) {
+      form.allowedDatasets.push(normalized)
     }
   }
+}
+
+function addDatasetTag() {
+  addDatasets(newDatasetInput.value.split(/[,，\s]+/).filter(Boolean))
   newDatasetInput.value = ''
 }
 
-function addSelectedDataset() {
-  if (!selectedDatasetToAdd.value) return
-  if (!form.allowedDatasets.includes(selectedDatasetToAdd.value)) {
-    form.allowedDatasets.push(selectedDatasetToAdd.value)
+function qualifyDiscoveredDataset(datasetName: string) {
+  const name = datasetName.trim()
+  if (!name || name.includes('.')) return name
+  const source = (discoveryDatabase.value || form.database || '').trim()
+  if (source && form.database && source.toLowerCase() !== form.database.toLowerCase()) {
+    return `${source}.${name}`
   }
-  selectedDatasetToAdd.value = ''
+  return name
+}
+
+function addSelectedDatasets() {
+  addDatasets(selectedDatasetsToAdd.value.map(qualifyDiscoveredDataset))
+  selectedDatasetsToAdd.value = []
+}
+
+function addAllMatchingDatasets() {
+  const matches = filteredDatasets.value
+  if (matches.length > 200) ElMessage.warning('单次最多添加 200 个 Dataset，请缩小筛选范围')
+  addDatasets(matches.slice(0, 200).map((dataset) => qualifyDiscoveredDataset(dataset.datasetName)))
+  selectedDatasetsToAdd.value = []
+}
+
+function onDefaultDatabaseChange() {
+  discoveryDatabase.value = form.database
+  datasets.value = []
+  selectedDatasetsToAdd.value = []
+}
+
+async function discoverMysql() {
+  discovering.value = true
+  try {
+    const sourceDatabase = discoveryDatabase.value || form.database
+    const { data } = await consoleApi.post('/v1/datasources/discover-mysql', {
+      workspaceId: form.workspaceId,
+      datasourceId: selectedId.value || undefined,
+      endpointConfig: { host: form.host, port: form.port, database: sourceDatabase },
+      username: form.username || undefined,
+      password: form.password || undefined,
+    })
+    databaseOptions.value = data.data.databases || []
+    if (sourceDatabase) {
+      datasets.value = data.data.datasets || []
+      selectedDatasetsToAdd.value = []
+      ElMessage.success(`已从 ${sourceDatabase} 加载 ${datasets.value.length} 个 Dataset`)
+    } else {
+      ElMessage.success(`已加载 ${databaseOptions.value.length} 个库，请选择默认库和 Dataset 来源库`)
+    }
+  } finally {
+    discovering.value = false
+  }
 }
 
 function removeDatasetTag(tag: string) {
@@ -378,7 +461,22 @@ onBeforeRouteLeave(() => confirmDiscard())
         <div v-if="form.type === 'MYSQL'" class="form-grid-3">
           <el-form-item label="Host"><el-input v-model="form.host" placeholder="127.0.0.1" /></el-form-item>
           <el-form-item label="Port"><el-input-number v-model="form.port" :min="1" :max="65535" style="width: 100%" /></el-form-item>
-          <el-form-item label="Database"><el-input v-model="form.database" placeholder="目标库名" /></el-form-item>
+          <el-form-item label="Database（可加载选择，也可手填）">
+            <div class="database-select">
+              <el-select
+                v-model="form.database"
+                filterable
+                allow-create
+                default-first-option
+                placeholder="选择或输入目标库名"
+                :loading="discovering"
+                @change="onDefaultDatabaseChange"
+              >
+                <el-option v-for="database in databaseOptions" :key="database" :value="database" :label="database" />
+              </el-select>
+              <el-button :loading="discovering" @click="discoverMysql">加载库 / 表</el-button>
+            </div>
+          </el-form-item>
         </div>
         <el-form-item v-else label="Elasticsearch 节点列表（逗号分隔）">
           <el-input v-model="form.esNodes" placeholder="http://127.0.0.1:9200" />
@@ -400,13 +498,54 @@ onBeforeRouteLeave(() => confirmDiscard())
 
         <el-divider content-position="left">允许访问的数据集白名单（allowed_datasets）</el-divider>
         <div class="tag-editor">
-          <div v-if="mode === 'edit' && datasets.length" class="tag-input-row">
-            <el-select v-model="selectedDatasetToAdd" filterable placeholder="从已同步元数据中选择 Dataset" style="width: 100%"
-              @change="addSelectedDataset">
-              <el-option v-for="dataset in datasets" :key="dataset.id" :value="dataset.datasetName"
-                :label="`${dataset.datasetName} (${dataset.datasetType})`" />
+          <div v-if="form.type === 'MYSQL' && databaseOptions.length" class="metadata-source-row">
+            <span>Dataset 来源库</span>
+            <el-select
+              v-model="discoveryDatabase"
+              filterable
+              placeholder="选择要检索的 Database"
+              :loading="discovering"
+              @change="discoverMysql"
+            >
+              <el-option v-for="database in databaseOptions" :key="database" :value="database" :label="database" />
             </el-select>
+            <el-button :loading="discovering" @click="discoverMysql">加载该库表</el-button>
           </div>
+          <template v-if="datasets.length">
+            <div class="metadata-filter-row">
+              <el-input
+                v-model="datasetPattern"
+                clearable
+                :prefix-icon="Search"
+                placeholder="正则筛选 Dataset，如 ^order_.*_(2024|2025)$"
+              />
+              <el-button :disabled="!filteredDatasets.length" @click="addAllMatchingDatasets">
+                添加全部匹配（{{ filteredDatasets.length }}）
+              </el-button>
+            </div>
+            <div v-if="datasetNameFilter.error" class="regex-error">{{ datasetNameFilter.error }}</div>
+            <div class="tag-input-row">
+              <el-select
+                v-model="selectedDatasetsToAdd"
+                multiple
+                filterable
+                collapse-tags
+                collapse-tags-tooltip
+                placeholder="多选需要加入白名单的 Dataset"
+                style="width: 100%"
+              >
+                <el-option
+                  v-for="dataset in filteredDatasets"
+                  :key="dataset.datasetName"
+                  :value="dataset.datasetName"
+                  :label="`${dataset.datasetName} (${dataset.datasetType})`"
+                />
+              </el-select>
+              <el-button type="primary" plain :disabled="!selectedDatasetsToAdd.length" @click="addSelectedDatasets">
+                添加所选
+              </el-button>
+            </div>
+          </template>
           <div class="tag-input-row">
             <el-input
               v-model="newDatasetInput"
@@ -415,6 +554,7 @@ onBeforeRouteLeave(() => confirmDiscard())
             />
             <el-button type="primary" plain @click="addDatasetTag">添加</el-button>
           </div>
+          <div class="whitelist-hint">正则仅选择当前已发现的具体表。默认库表保存为 table；同实例其他库表保存为 schema.table，可用于 TEMPLATE 跨库 JOIN；不会自动授权未来新增表。</div>
           <div class="tag-list">
             <el-tag
               v-for="tag in form.allowedDatasets"
@@ -459,6 +599,15 @@ onBeforeRouteLeave(() => confirmDiscard())
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
 .form-grid-3 { display: grid; grid-template-columns: 2fr 1fr 2fr; gap: 0 16px; }
 .tag-editor { display: flex; flex-direction: column; gap: 10px; }
+.database-select { display: flex; gap: 8px; width: 100%; }
+.database-select .el-select { flex: 1; min-width: 0; }
+.metadata-filter-row { display: flex; gap: 8px; }
+.metadata-source-row { display: flex; align-items: center; gap: 10px; }
+.metadata-source-row > span { flex: none; font-size: 13px; color: var(--el-text-color-regular); }
+.metadata-source-row .el-select { flex: 1; min-width: 0; }
+.metadata-filter-row .el-input { flex: 1; min-width: 0; }
+.regex-error { color: var(--el-color-danger); font-size: 12px; }
+.whitelist-hint { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
 .tag-input-row { display: flex; gap: 8px; }
 .tag-list { display: flex; flex-wrap: wrap; gap: 8px; min-height: 36px; padding: 10px; background: #fafafa; border: 1px dashed #d9d9d9; border-radius: 6px; }
 .empty-hint { font-size: 12px; color: var(--el-text-color-secondary); line-height: 32px; }

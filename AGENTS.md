@@ -274,7 +274,7 @@ pnpm --dir frontend --filter @data-api/console preview
 
 ## 8. 必须保持的领域与安全约束
 
-1. **只读和参数化**：MySQL 只允许单条 SELECT，执行 JSqlParser AST 审计、Dataset 白名单、跨库和危险函数拦截；禁止 `${}` 直拼，使用 `#{}` 预编译参数。ES 保持结构化 DSL 校验和 script/painless 拦截。
+1. **只读和参数化**：MySQL 只允许单条 SELECT，执行 JSqlParser AST 审计和 Dataset 白名单；默认库表使用 `table`，同一 Physical Endpoint 内跨库表必须逐项授权为 `schema.table`，系统 Schema、未授权跨库及跨实例 JOIN 仍禁止；WIZARD 仅支持默认库单表，跨库查询必须使用 TEMPLATE。禁止 `${}` 直拼，使用 `#{}` 预编译参数。ES 保持结构化 DSL 校验和 script/painless 拦截。
 2. **ES 多版本兼容**：执行适配器使用低层 RestClient 支持 ES 7.10+ / 8.x；不要未经兼容性验证就换成只面向 ES 8 的强类型客户端。
 3. **不可变契约**：首次发布后 Data API 的 Workspace、HTTP method、path 冻结；API Version 发布后执行契约和 Datasource 绑定不可变。
 4. **Datasource 数据范围冻结**：被已发布、已废弃或可恢复下线版本引用后，禁止原地切 Physical Endpoint、切数据库或扩大白名单。收紧白名单允许，但必须推进 `policyEpoch` 并使相关 L1/L2/陈旧缓存不可达；扩大范围应新建 Datasource、发布新版本并重新授权。

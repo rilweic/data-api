@@ -19,7 +19,7 @@ _Avoid_: Host, Server, Physical DB, Storage Cluster
 _Avoid_: Database, Connection, Cluster, DB
 
 **Dataset**:
-Datasource 中可被查询的具体结构单元——在 MySQL 中对应表或视图，在 Elasticsearch 中对应索引或别名。
+Datasource 中可被查询的具体结构单元——在 MySQL 中对应表或视图（默认库使用 `table`，同实例跨库授权使用 `schema.table`），在 Elasticsearch 中对应索引或别名。
 _Avoid_: Table, Index, Data Asset, Schema Object, 库表
 
 ### 接口与数据治理

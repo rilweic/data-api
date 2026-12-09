@@ -2,6 +2,8 @@ package com.dataapi.controlplane.web;
 
 import com.dataapi.common.model.ApiResponse;
 import com.dataapi.controlplane.security.AuthorizationService;
+import com.dataapi.controlplane.service.DatasourceDiscoveryService;
+import com.dataapi.controlplane.service.DatasourceDiscoveryService.DiscoveryResult;
 import com.dataapi.controlplane.service.DatasourceService;
 import com.dataapi.datasource.model.DatasourceModels.BudgetConfig;
 import com.dataapi.datasource.model.DatasourceModels.EndpointConfig;
@@ -22,6 +24,7 @@ import java.util.UUID;
 public class ConsoleDatasourceController {
 
     private final DatasourceService datasourceService;
+    private final DatasourceDiscoveryService discoveryService;
     private final AuthorizationService authz;
 
     @Data
@@ -47,6 +50,15 @@ public class ConsoleDatasourceController {
     }
 
     @Data
+    public static class DiscoverMysqlReq {
+        private Long workspaceId;
+        private Long datasourceId;
+        private EndpointConfig endpointConfig;
+        private String username;
+        private String password;
+    }
+
+    @Data
     public static class UpdateDatasourceReq {
         private String name;
         private EndpointConfig endpointConfig;
@@ -54,6 +66,18 @@ public class ConsoleDatasourceController {
         private String password;
         private List<String> allowedDatasets;
         private BudgetConfig budgetConfig;
+    }
+
+    @PostMapping("/datasources/discover-mysql")
+    public ApiResponse<DiscoveryResult> discoverMysql(@RequestBody DiscoverMysqlReq req) {
+        if (req.getDatasourceId() != null) {
+            authz.requireDatasourceRole(req.getDatasourceId(), AuthorizationService.DEV_OR_ADMIN);
+        } else {
+            authz.requireWorkspaceRole(req.getWorkspaceId(), AuthorizationService.DEV_OR_ADMIN);
+        }
+        SysUser user = authz.requireConsoleUser();
+        return ApiResponse.ok(UUID.randomUUID().toString(), discoveryService.discoverMySql(
+                req.getDatasourceId(), req.getEndpointConfig(), req.getUsername(), req.getPassword(), user.getId()));
     }
 
     @GetMapping("/physical-endpoints")

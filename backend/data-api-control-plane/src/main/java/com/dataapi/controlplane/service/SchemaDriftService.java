@@ -60,6 +60,7 @@ public class SchemaDriftService {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "Datasource not found: " + datasourceId);
         }
         Set<String> allowed = new LinkedHashSet<>(fromJsonList(ds.getAllowedDatasets()));
+        Set<String> allowedLower = allowed.stream().map(SchemaDriftService::lower).collect(Collectors.toSet());
         List<DiscoveredDataset> discovered;
         if ("MYSQL".equalsIgnoreCase(ds.getType())) {
             EndpointConfig ep = fromJson(ds.getEndpointConfig(), EndpointConfig.class);
@@ -73,19 +74,22 @@ public class SchemaDriftService {
         Map<String, DatasetMetadata> existingByName = datasetMetadataMapper.selectList(
                         new LambdaQueryWrapper<DatasetMetadata>().eq(DatasetMetadata::getDatasourceId, datasourceId))
                 .stream().collect(Collectors.toMap(DatasetMetadata::getDatasetName, d -> d, (a, b) -> b));
+        Map<String, DatasetMetadata> existingByLower = existingByName.entrySet().stream()
+                .collect(Collectors.toMap(e -> lower(e.getKey()), Map.Entry::getValue, (a, b) -> b));
 
         Map<String, Map<String, Object>> driftDetailsByDataset = new LinkedHashMap<>();
-        Set<String> discoveredNames = discovered.stream().map(DiscoveredDataset::getDatasetName)
+        Set<String> discoveredNames = discovered.stream().map(d -> lower(d.getDatasetName()))
                 .collect(Collectors.toSet());
-        for (String knownDataset : existingByName.keySet()) {
-            if (allowed.contains(knownDataset) && !discoveredNames.contains(knownDataset)) {
-                driftDetailsByDataset.put(knownDataset, Map.of("datasetRemoved", true));
+        for (Map.Entry<String, DatasetMetadata> entry : existingByLower.entrySet()) {
+            String knownDataset = entry.getKey();
+            if (allowedLower.contains(knownDataset) && !discoveredNames.contains(knownDataset)) {
+                driftDetailsByDataset.put(entry.getValue().getDatasetName(), Map.of("datasetRemoved", true));
             }
         }
         LocalDateTime now = LocalDateTime.now();
 
         for (DiscoveredDataset item : discovered) {
-            DatasetMetadata prev = existingByName.get(item.getDatasetName());
+            DatasetMetadata prev = existingByLower.get(lower(item.getDatasetName()));
             if (prev == null) {
                 DatasetMetadata meta = new DatasetMetadata();
                 meta.setDatasourceId(datasourceId);
@@ -115,12 +119,15 @@ public class SchemaDriftService {
                 .eq(ApiVersion::getDatasourceId, datasourceId)
                 .in(ApiVersion::getStatus, List.of("PUBLISHED", "DEPRECATED")));
         if (!driftDetailsByDataset.isEmpty()) {
+            Map<String, Map<String, Object>> driftByLower = driftDetailsByDataset.entrySet().stream()
+                    .collect(Collectors.toMap(e -> lower(e.getKey()), Map.Entry::getValue, (a, b) -> b));
             for (ApiVersion ver : activeVersions) {
                 List<String> refs = fromJsonList(ver.getReferencedDatasets());
                 Map<String, Object> apiDrifts = new LinkedHashMap<>();
                 for (String ref : refs) {
-                    if (driftDetailsByDataset.containsKey(ref)) {
-                        apiDrifts.put(ref, driftDetailsByDataset.get(ref));
+                    Map<String, Object> detail = driftByLower.get(lower(ref));
+                    if (detail != null) {
+                        apiDrifts.put(ref, detail);
                     }
                 }
                 if (!apiDrifts.isEmpty()) {
@@ -160,6 +167,10 @@ public class SchemaDriftService {
                 .driftedDatasets(new ArrayList<>(driftDetailsByDataset.keySet()))
                 .affectedApiIds(affectedApis)
                 .build();
+    }
+
+    private static String lower(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT);
     }
 
     private Map<String, Object> computeSchemaDiff(String oldSnapshotJson, List<ColumnInfo> newCols) {

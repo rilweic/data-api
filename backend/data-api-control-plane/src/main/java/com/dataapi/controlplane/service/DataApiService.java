@@ -536,6 +536,13 @@ public class DataApiService {
                                                    Set<String> allowedDatasets) {
         if ("MYSQL".equalsIgnoreCase(dsType)) {
             if ("WIZARD".equalsIgnoreCase(queryMode)) {
+                if (datasetName == null || datasetName.isBlank()) {
+                    throw new BusinessException(ErrorCode.PARAM_INVALID, "WIZARD 模式必须指定 Dataset");
+                }
+                if (datasetName.contains(".") || datasetName.contains("`")) {
+                    throw new BusinessException(ErrorCode.PARAM_INVALID,
+                            "WIZARD 模式不支持带 Schema/库名的 Dataset，跨库查询请使用 TEMPLATE 模式");
+                }
                 Set<String> refs = Set.of(datasetName);
                 sqlAuditor.validateDatasetWhitelist(refs, allowedDatasets);
                 return refs;
