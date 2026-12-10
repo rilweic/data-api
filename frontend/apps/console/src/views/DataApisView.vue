@@ -6,6 +6,8 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { consoleApi } from '@/api'
 import { useSessionStore } from '@/stores/session'
+import CategorySidebar from '@/components/CategorySidebar.vue'
+import { usePersistentFlag } from '@/composables/usePersistentFlag'
 
 interface ParamDef {
   name: string
@@ -102,6 +104,13 @@ const categoryCounts = computed(() => {
   }
   return counts
 })
+
+const { value: catSiderCollapsed, toggle: toggleCatSider } = usePersistentFlag('data-api-market-cat-collapsed')
+const categoryNavItems = computed(() => categoryOptions.value.map((name) => ({
+  name,
+  description: categories.value.find((category) => category.name === name)?.description,
+  count: categoryCounts.value[name] || 0,
+})))
 
 const filteredApis = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -559,35 +568,28 @@ onBeforeRouteLeave(() => confirmDiscard())
         </div>
       </template>
 
-      <div class="cat-filter-bar">
-        <div class="cat-pills">
-          <button
-            type="button"
-            class="cat-pill"
-            :class="{ active: selectedCategory === '' }"
-            @click="selectedCategory = ''"
-          >
-            全部分类 <span class="pill-count">{{ apis.length }}</span>
-          </button>
-          <button
-            v-for="cat in categoryOptions"
-            :key="cat"
-            type="button"
-            class="cat-pill"
-            :class="{ active: selectedCategory === cat }"
-            @click="selectedCategory = cat"
-          >
-            {{ cat }} <span class="pill-count">{{ categoryCounts[cat] || 0 }}</span>
-          </button>
-        </div>
-        <el-button
-          v-if="session.canDevelopCurrentWorkspace"
-          size="small"
-          plain
-          @click="showCategoryManager = !showCategoryManager"
+      <div class="api-category-layout" :class="{ 'cat-collapsed': catSiderCollapsed }">
+        <CategorySidebar
+          :categories="categoryNavItems"
+          :total-count="apis.length"
+          :selected="selectedCategory"
+          :collapsed="catSiderCollapsed"
+          collapse-key="data-api-market-cat-collapsed"
+          @select="(category) => { selectedCategory = category }"
+          @toggle-collapse="toggleCatSider"
         >
-          {{ showCategoryManager ? '收起分类管理' : '管理分类' }}
-        </el-button>
+          <template #quick-filters>
+            <button
+              v-if="session.canDevelopCurrentWorkspace"
+              type="button"
+              class="cat-nav-item"
+              @click="showCategoryManager = !showCategoryManager"
+            >
+              <el-icon><Plus /></el-icon>
+              <span class="cat-nav-name">{{ showCategoryManager ? '收起分类管理' : '管理分类' }}</span>
+            </button>
+          </template>
+        </CategorySidebar>
       </div>
 
       <div v-if="showCategoryManager" class="cat-manager-box">
@@ -964,19 +966,18 @@ onBeforeRouteLeave(() => confirmDiscard())
   border-radius: 8px;
 }
 .inline-create-title { font-weight: 600; margin-bottom: 12px; color: #1677ff; }
-.cat-filter-bar {
-  display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  flex-wrap: wrap; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #f0f2f5;
+.api-category-layout {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  margin-bottom: 14px;
+  transition: grid-template-columns 0.2s ease;
 }
-.cat-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.cat-pill {
-  display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
-  font-size: 13px; color: var(--el-text-color-regular); background: #f5f7fa;
-  border: 1px solid transparent; border-radius: 16px; cursor: pointer; transition: all 0.15s;
+.api-category-layout.cat-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
+@media (max-width: 900px) {
+  .api-category-layout, .api-category-layout.cat-collapsed { grid-template-columns: minmax(0, 1fr); }
 }
-.cat-pill:hover { color: #1677ff; background: #e6f4ff; }
-.cat-pill.active { color: #fff; background: #1677ff; font-weight: 500; }
-.pill-count { font-size: 11px; opacity: 0.85; }
 .cat-manager-box {
   margin-bottom: 14px; padding: 12px 14px; background: #fafcff;
   border: 1px dashed #91caff; border-radius: 8px;
