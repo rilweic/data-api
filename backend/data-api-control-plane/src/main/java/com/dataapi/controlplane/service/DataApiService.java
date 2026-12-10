@@ -127,6 +127,25 @@ public class DataApiService {
     }
 
     @Transactional(rollbackFor = Exception.class)
+    public List<ApiCategory> reorderCategories(List<Long> orderedIds) {
+        if (orderedIds == null || orderedIds.isEmpty() || orderedIds.size() > 200
+                || new HashSet<>(orderedIds).size() != orderedIds.size()) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "分类排序必须提交完整且不重复的分类 ID 列表");
+        }
+        List<ApiCategory> existing = listCategories();
+        Set<Long> existingIds = existing.stream().map(ApiCategory::getId).collect(java.util.stream.Collectors.toSet());
+        if (existing.size() != orderedIds.size() || !existingIds.equals(new HashSet<>(orderedIds))) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "分类排序必须包含当前全部分类");
+        }
+        for (int i = 0; i < orderedIds.size(); i++) {
+            apiCategoryMapper.update(null, new LambdaUpdateWrapper<ApiCategory>()
+                    .eq(ApiCategory::getId, orderedIds.get(i))
+                    .set(ApiCategory::getSortOrder, (i + 1) * 10));
+        }
+        return listCategories();
+    }
+
+    @Transactional(rollbackFor = Exception.class)
     public void deleteCategory(Long categoryId) {
         ApiCategory cat = apiCategoryMapper.selectById(categoryId);
         if (cat == null) {

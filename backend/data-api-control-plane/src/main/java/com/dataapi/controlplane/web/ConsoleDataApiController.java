@@ -60,6 +60,11 @@ public class ConsoleDataApiController {
     }
 
     @Data
+    public static class ReorderCategoriesReq {
+        private List<Long> orderedIds;
+    }
+
+    @Data
     public static class CreateVersionReq {
         private Long datasourceId;
         private String versionTag;
@@ -85,6 +90,12 @@ public class ConsoleDataApiController {
         SysUser user = authz.requireAnyWorkspaceRole(AuthorizationService.DEV_OR_ADMIN);
         return ApiResponse.ok(UUID.randomUUID().toString(),
                 dataApiService.createCategory(req.getName(), req.getDescription(), req.getSortOrder(), user.getId()));
+    }
+
+    @PutMapping("/api-categories/order")
+    public ApiResponse<List<ApiCategory>> reorderCategories(@RequestBody ReorderCategoriesReq req) {
+        authz.requireAnyWorkspaceRole(AuthorizationService.DEV_OR_ADMIN);
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.reorderCategories(req.getOrderedIds()));
     }
 
     @DeleteMapping("/api-categories/{categoryId}")

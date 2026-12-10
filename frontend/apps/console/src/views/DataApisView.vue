@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { ApiCategoryItem, ApiVersionItem, DataApiItem, DatasourceItem, DryRunResult } from '@data-api/shared'
-import { ArrowLeft, CaretRight, Plus, Promotion, Search } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowLeft, ArrowUp, CaretRight, Close, Plus, Promotion, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
@@ -30,9 +30,9 @@ const router = useRouter()
 const apis = ref<DataApiItem[]>([])
 const categories = ref<ApiCategoryItem[]>([])
 const selectedCategory = ref('')
-const showCategoryManager = ref(false)
 const newCategoryForm = reactive({ name: '', description: '' })
 const savingCategory = ref(false)
+const reordering = ref(false)
 const datasources = ref<DatasourceItem[]>([])
 const versions = ref<ApiVersionItem[]>([])
 const selectedApi = ref<DataApiItem | null>(null)
@@ -110,11 +110,16 @@ const categoryCounts = computed(() => {
 })
 
 const { value: catSiderCollapsed, toggle: toggleCatSider } = usePersistentFlag('data-api-market-cat-collapsed')
-const categoryNavItems = computed(() => categoryOptions.value.map((name) => ({
-  name,
-  description: categories.value.find((category) => category.name === name)?.description,
-  count: categoryCounts.value[name] || 0,
-})))
+const categoryNavItems = computed(() => categoryOptions.value.map((name) => {
+  const configured = categories.value.find((category) => category.name === name)
+  return {
+    id: configured?.id,
+    name,
+    description: configured?.description,
+    count: categoryCounts.value[name] || 0,
+    sortOrder: configured?.sortOrder,
+  }
+}))
 
 const filteredApis = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -210,6 +215,24 @@ async function deleteCategory(cat: ApiCategoryItem) {
   ElMessage.success(`已删除分类「${cat.name}」`)
   if (selectedCategory.value === cat.name) selectedCategory.value = ''
   await loadApis()
+}
+
+async function moveCategory(categoryId: number | undefined, direction: -1 | 1) {
+  if (!categoryId) return
+  const index = categories.value.findIndex((category) => category.id === categoryId)
+  const target = index + direction
+  if (index < 0 || target < 0 || target >= categories.value.length) return
+  reordering.value = true
+  try {
+    const ordered = [...categories.value]
+    const current = ordered[index]
+    ordered[index] = ordered[target]
+    ordered[target] = current
+    await consoleApi.put('/v1/api-categories/order', { orderedIds: ordered.map((category) => category.id) })
+    await loadApis()
+  } finally {
+    reordering.value = false
+  }
 }
 
 async function updateSelectedApiCategory(newCat: string) {
@@ -604,41 +627,52 @@ onBeforeRouteLeave(() => confirmDiscard())
           :selected="selectedCategory"
           :collapsed="catSiderCollapsed"
           collapse-key="data-api-market-cat-collapsed"
+          quick-title="分类管理"
           @select="(category) => { selectedCategory = category }"
           @toggle-collapse="toggleCatSider"
         >
-          <template #quick-filters>
-            <button
-              v-if="session.canDevelopCurrentWorkspace"
-              type="button"
-              class="cat-nav-item"
-              @click="showCategoryManager = !showCategoryManager"
+          <template v-if="session.canDevelopCurrentWorkspace" #quick-filters>
+            <div class="cat-inline-add">
+              <el-input v-model="newCategoryForm.name" placeholder="新分类名称" @keyup.enter="addCategory" />
+              <el-input v-model="newCategoryForm.description" placeholder="分类简介（可选）" @keyup.enter="addCategory" />
+              <el-button type="primary" plain :icon="Plus" :loading="savingCategory" @click="addCategory">新增分类</el-button>
+            </div>
+          </template>
+          <template #category-actions="{ category }">
+            <el-button
+              link
+              size="small"
+              title="上移分类"
+              aria-label="上移分类"
+              :disabled="reordering || categories[0]?.id === category.id"
+              @click.stop="moveCategory(category.id, -1)"
             >
-              <el-icon><Plus /></el-icon>
-              <span class="cat-nav-name">{{ showCategoryManager ? '收起分类管理' : '管理分类' }}</span>
-            </button>
+              <el-icon><ArrowUp /></el-icon>
+            </el-button>
+            <el-button
+              link
+              size="small"
+              title="下移分类"
+              aria-label="下移分类"
+              :disabled="reordering || categories[categories.length - 1]?.id === category.id"
+              @click.stop="moveCategory(category.id, 1)"
+            >
+              <el-icon><ArrowDown /></el-icon>
+            </el-button>
+            <el-button
+              v-if="session.isSuperAdmin"
+              link
+              type="danger"
+              size="small"
+              title="删除分类"
+              aria-label="删除分类"
+              @click.stop="deleteCategory(categories.find((item) => item.id === category.id)!)"
+            >
+              <el-icon><Close /></el-icon>
+            </el-button>
           </template>
         </CategorySidebar>
         <div class="api-category-main">
-      <div v-if="showCategoryManager" class="cat-manager-box">
-        <div class="cat-manager-form">
-          <el-input v-model="newCategoryForm.name" placeholder="新分类名称（如：供应链数据）" style="width: 220px" @keyup.enter="addCategory" />
-          <el-input v-model="newCategoryForm.description" placeholder="分类简介（可选）" style="width: 280px" @keyup.enter="addCategory" />
-          <el-button type="primary" :loading="savingCategory" @click="addCategory">新增分类</el-button>
-        </div>
-        <div class="cat-manager-tags">
-          <el-tag
-            v-for="cat in categories"
-            :key="cat.id"
-            :closable="session.isSuperAdmin"
-            size="large"
-            @close="deleteCategory(cat)"
-          >
-            {{ cat.name }}
-          </el-tag>
-        </div>
-      </div>
-
       <div v-if="showCreateApiPanel" class="inline-create-box">
         <div class="inline-create-title">快速注册 Data API（创建后直接进入 SQL/DSL 与脱敏试跑工作台）</div>
         <el-form :model="apiForm" label-position="top">
@@ -1025,7 +1059,6 @@ onBeforeRouteLeave(() => confirmDiscard())
 }
 .api-category-layout.cat-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
 .api-category-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.api-category-main .cat-manager-box,
 .api-category-main .inline-create-box { margin-bottom: 0; }
 .batch-category-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -1034,12 +1067,8 @@ onBeforeRouteLeave(() => confirmDiscard())
 @media (max-width: 900px) {
   .api-category-layout, .api-category-layout.cat-collapsed { grid-template-columns: minmax(0, 1fr); }
 }
-.cat-manager-box {
-  margin-bottom: 14px; padding: 12px 14px; background: #fafcff;
-  border: 1px dashed #91caff; border-radius: 8px;
-}
-.cat-manager-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-.cat-manager-tags { display: flex; gap: 8px; flex-wrap: wrap; }
+.cat-inline-add { display: flex; flex-direction: column; gap: 8px; }
+.cat-inline-add .el-button { margin: 0; }
 .create-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
 .workbench-page { display: flex; flex-direction: column; gap: 14px; }
 .version-pills { display: flex; gap: 6px; flex-wrap: wrap; }

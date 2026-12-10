@@ -199,6 +199,32 @@ class VersionLifecycleTest {
     }
 
     @Test
+    void categoryReorderPersistsCompleteOrder() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        dataApiService.createCategory("Orders_A_" + suffix, "first", 100, 1L);
+        dataApiService.createCategory("Orders_B_" + suffix, "second", 100, 1L);
+        List<Long> originalIds = dataApiService.listCategories().stream().map(ApiCategory::getId).toList();
+        List<Long> reversedIds = new java.util.ArrayList<>(originalIds);
+        java.util.Collections.reverse(reversedIds);
+        try {
+            ResponseEntity<Map> login = restTemplate.postForEntity("/console-api/auth/login",
+                    Map.of("username", "admin", "password", "test-admin-password-123"), Map.class);
+            String token = (String) ((Map<String, Object>) login.getBody().get("data")).get("token");
+            HttpHeaders headers = new HttpHeaders();
+            headers.setBearerAuth(token);
+            ResponseEntity<Map> response = restTemplate.exchange("/console-api/v1/api-categories/order", HttpMethod.PUT,
+                    new HttpEntity<>(Map.of("orderedIds", reversedIds), headers), Map.class);
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+            List<Map<String, Object>> rows = (List<Map<String, Object>>) response.getBody().get("data");
+            assertThat(rows.get(0).get("id")).isEqualTo(reversedIds.get(0).intValue());
+            assertThat(rows.get(0).get("sortOrder")).isEqualTo(10);
+            assertThat(rows.get(1).get("sortOrder")).isEqualTo(20);
+        } finally {
+            dataApiService.reorderCategories(originalIds);
+        }
+    }
+
+    @Test
     void batchUpdateCategoryUsesCanonicalNameForAllSelectedApis() {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         String canonical = "Orders_" + suffix;

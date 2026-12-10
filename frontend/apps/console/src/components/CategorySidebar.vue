@@ -4,9 +4,11 @@ import { useSlots } from 'vue'
 import { categoryColor, categoryIcon } from './catalogCategory'
 
 export interface CategoryNavItem {
+  id?: number
   name: string
   description?: string
   count: number
+  sortOrder?: number
 }
 
 const props = defineProps<{
@@ -16,6 +18,7 @@ const props = defineProps<{
   allActive?: boolean
   collapsed: boolean
   collapseKey: string
+  quickTitle?: string
 }>()
 const emit = defineEmits<{
   select: [category: string]
@@ -57,32 +60,35 @@ function categoryTitle(category: CategoryNavItem) {
         <span class="cat-nav-name">所有接口</span>
         <span class="cat-nav-count">{{ totalCount }}</span>
       </button>
-      <button
-        v-for="category in categories"
-        :key="category.name"
-        type="button"
-        class="cat-nav-item"
-        :class="{ active: selected === category.name }"
-        :title="categoryTitle(category)"
-        @click="emit('select', category.name)"
-      >
-        <span class="cat-icon" :style="{ color: categoryColor(category.name) }">
-          <el-icon><component :is="categoryIcon(category.name)" /></el-icon>
+      <div v-for="category in categories" :key="category.name" class="cat-nav-row">
+        <button
+          type="button"
+          class="cat-nav-item"
+          :class="{ active: selected === category.name }"
+          :title="categoryTitle(category)"
+          @click="emit('select', category.name)"
+        >
+          <span class="cat-icon" :style="{ color: categoryColor(category.name) }">
+            <el-icon><component :is="categoryIcon(category.name)" /></el-icon>
+          </span>
+          <span class="cat-nav-name">{{ category.name }}</span>
+          <span class="cat-nav-count">{{ category.count }}</span>
+        </button>
+        <span v-if="!collapsed && slots['category-actions']" class="cat-nav-actions" @click.stop>
+          <slot name="category-actions" :category="category" />
         </span>
-        <span class="cat-nav-name">{{ category.name }}</span>
-        <span class="cat-nav-count">{{ category.count }}</span>
-      </button>
+      </div>
 
       <template v-if="slots['quick-filters']">
         <div class="cat-divider" />
-        <div class="cat-section-title">快捷筛选</div>
+        <div v-if="quickTitle !== ''" class="cat-section-title">{{ quickTitle || '快捷筛选' }}</div>
         <slot name="quick-filters" />
       </template>
     </div>
   </aside>
 </template>
 
-<style scoped>
+<style>
 .market-cat-sider {
   position: sticky;
   top: 0;
@@ -180,6 +186,10 @@ function categoryTitle(category: CategoryNavItem) {
   border-radius: 0 3px 3px 0;
   background: #1677ff;
 }
+.cat-nav-row { display: flex; align-items: center; min-width: 0; }
+.cat-nav-row .cat-nav-item { flex: 1; min-width: 0; }
+.cat-nav-actions { display: inline-flex; align-items: center; flex: none; }
+.cat-nav-actions .el-button { min-width: 20px; height: 22px; margin-left: 0; padding: 0 2px; }
 .cat-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .cat-nav-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cat-nav-count {
