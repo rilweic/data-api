@@ -590,8 +590,7 @@ onBeforeRouteLeave(() => confirmDiscard())
             </button>
           </template>
         </CategorySidebar>
-      </div>
-
+        <div class="api-category-main">
       <div v-if="showCategoryManager" class="cat-manager-box">
         <div class="cat-manager-form">
           <el-input v-model="newCategoryForm.name" placeholder="新分类名称（如：供应链数据）" style="width: 220px" @keyup.enter="addCategory" />
@@ -679,6 +678,8 @@ onBeforeRouteLeave(() => confirmDiscard())
           </template>
         </el-table-column>
       </el-table>
+        </div>
+      </div>
     </el-card>
   </div>
 
@@ -975,6 +976,9 @@ onBeforeRouteLeave(() => confirmDiscard())
   transition: grid-template-columns 0.2s ease;
 }
 .api-category-layout.cat-collapsed { grid-template-columns: 56px minmax(0, 1fr); }
+.api-category-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.api-category-main .cat-manager-box,
+.api-category-main .inline-create-box { margin-bottom: 0; }
 @media (max-width: 900px) {
   .api-category-layout, .api-category-layout.cat-collapsed { grid-template-columns: minmax(0, 1fr); }
 }
