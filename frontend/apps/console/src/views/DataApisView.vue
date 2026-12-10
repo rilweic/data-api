@@ -32,6 +32,7 @@ const categories = ref<ApiCategoryItem[]>([])
 const selectedCategory = ref('')
 const newCategoryForm = reactive({ name: '', description: '' })
 const savingCategory = ref(false)
+const showCreateCategoryPanel = ref(false)
 const reordering = ref(false)
 const datasources = ref<DatasourceItem[]>([])
 const versions = ref<ApiVersionItem[]>([])
@@ -199,10 +200,17 @@ async function addCategory() {
     ElMessage.success(`分类「${newCategoryForm.name.trim()}」已创建`)
     newCategoryForm.name = ''
     newCategoryForm.description = ''
+    showCreateCategoryPanel.value = false
     await loadApis()
   } finally {
     savingCategory.value = false
   }
+}
+
+function cancelCreateCategory() {
+  showCreateCategoryPanel.value = false
+  newCategoryForm.name = ''
+  newCategoryForm.description = ''
 }
 
 async function deleteCategory(cat: ApiCategoryItem) {
@@ -632,10 +640,16 @@ onBeforeRouteLeave(() => confirmDiscard())
           @toggle-collapse="toggleCatSider"
         >
           <template v-if="session.canDevelopCurrentWorkspace" #quick-filters>
-            <div class="cat-inline-add">
+            <el-button v-if="!showCreateCategoryPanel" plain :icon="Plus" @click="showCreateCategoryPanel = true">
+              新增分类
+            </el-button>
+            <div v-else class="cat-inline-add">
               <el-input v-model="newCategoryForm.name" placeholder="新分类名称" @keyup.enter="addCategory" />
               <el-input v-model="newCategoryForm.description" placeholder="分类简介（可选）" @keyup.enter="addCategory" />
-              <el-button type="primary" plain :icon="Plus" :loading="savingCategory" @click="addCategory">新增分类</el-button>
+              <div class="cat-inline-add-actions">
+                <el-button type="primary" :loading="savingCategory" @click="addCategory">确认新增</el-button>
+                <el-button link :disabled="savingCategory" @click="cancelCreateCategory">取消</el-button>
+              </div>
             </div>
           </template>
           <template #category-actions="{ category }">
@@ -1069,6 +1083,7 @@ onBeforeRouteLeave(() => confirmDiscard())
 }
 .cat-inline-add { display: flex; flex-direction: column; gap: 8px; }
 .cat-inline-add .el-button { margin: 0; }
+.cat-inline-add-actions { display: flex; gap: 8px; }
 .create-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
 .workbench-page { display: flex; flex-direction: column; gap: 14px; }
 .version-pills { display: flex; gap: 6px; flex-wrap: wrap; }
