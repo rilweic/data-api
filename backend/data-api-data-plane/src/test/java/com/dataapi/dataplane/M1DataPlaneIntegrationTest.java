@@ -368,4 +368,44 @@ class M1DataPlaneIntegrationTest {
         assertThat(prom.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(prom.getBody()).contains("dataapi_requests_total");
     }
+
+    @Test
+    void deletingLastVersionAlsoRemovesApiFromSnapshot() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        DataApi api = new DataApi();
+        api.setWorkspaceId(1L);
+        api.setCode("snapshot_cleanup_" + suffix);
+        api.setName("Snapshot Cleanup API");
+        api.setHttpMethod("GET");
+        api.setApiPath("/snapshot-cleanup-" + suffix);
+        api.setAccessLevel("RESTRICTED");
+        api.setDriftStatus("NORMAL");
+        dataApiMapper.insert(api);
+
+        ApiVersion version = new ApiVersion();
+        version.setApiId(api.getId());
+        version.setDatasourceId(1L);
+        version.setVersionTag("cleanup");
+        version.setStatus("OFFLINE");
+        version.setQueryMode("TEMPLATE");
+        version.setDatasetName("workspace");
+        version.setReferencedDatasets("[\"workspace\"]");
+        version.setQueryTemplate("SELECT id FROM workspace");
+        version.setGuardrailConfig("{}");
+        version.setCacheConfig("{}");
+        version.setCacheEpoch(1L);
+        apiVersionMapper.insert(version);
+
+        long upsert = recordChange("API_VERSION", version.getId(), "UPSERT");
+        syncUpTo(upsert, "API_VERSION", version.getId(), "UPSERT");
+        assertThat(syncManager.currentSnapshot().getApisById()).containsKey(api.getId());
+
+        apiVersionMapper.deleteById(version.getId());
+        dataApiMapper.deleteById(api.getId());
+        long deletion = recordChange("API_VERSION", version.getId(), "DELETE");
+        syncUpTo(deletion, "API_VERSION", version.getId(), "DELETE");
+
+        assertThat(syncManager.currentSnapshot().getApiVersionsById()).doesNotContainKey(version.getId());
+        assertThat(syncManager.currentSnapshot().getApisById()).doesNotContainKey(api.getId());
+    }
 }

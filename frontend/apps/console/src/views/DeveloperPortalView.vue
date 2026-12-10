@@ -14,6 +14,8 @@ import {
   Box,
   Compass,
   CopyDocument,
+  DArrowLeft,
+  DArrowRight,
   DataAnalysis,
   Folder,
   Grid,
@@ -29,6 +31,7 @@ import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { usePersistentFlag } from '@/composables/usePersistentFlag'
 
 const TOKEN_KEY = 'data_api_console_token'
 const portalApi = createApiClient('/portal-api', TOKEN_KEY)
@@ -72,6 +75,7 @@ const usage = ref<Record<number, {
 }>>({})
 
 // --- API Marketplace State ---
+const { value: catSiderCollapsed, toggle: toggleCatSider } = usePersistentFlag('data-api-market-cat-collapsed')
 const keyword = ref('')
 const selectedCategory = ref('')
 const accessFilter = ref<'ALL' | 'OPEN' | 'RESTRICTED'>('ALL')
@@ -522,54 +526,73 @@ onBeforeUnmount(() => {
 <template>
   <div class="developer-content">
         <!-- View 1A: API Marketplace Lobby (Left Category Sidebar + Search/Filter Bar + Card Grid) -->
-        <div v-if="activeMenu === 'catalog' && !activeDetailItem" class="market-layout">
+        <div v-if="activeMenu === 'catalog' && !activeDetailItem" class="market-layout" :class="{ 'cat-collapsed': catSiderCollapsed }">
           <!-- Left Category Sidebar ("接口分类大全") -->
-          <aside class="market-cat-sider">
-            <div class="cat-section-title">接口分类大全</div>
-            <button
-              type="button"
-              class="cat-nav-item"
-              :class="{ active: selectedCategory === '' && quickFilter === 'NONE' }"
-              @click="selectMarketCategory('')"
-            >
-              <el-icon><Grid /></el-icon>
-              <span class="cat-nav-name">所有接口</span>
-              <span class="cat-nav-count">{{ totalCatalogCount }}</span>
-            </button>
-            <button
-              v-for="cat in catalogCategories"
-              :key="cat.name"
-              type="button"
-              class="cat-nav-item"
-              :class="{ active: selectedCategory === cat.name && quickFilter === 'NONE' }"
-              :title="cat.description || cat.name"
-              @click="selectMarketCategory(cat.name)"
-            >
-              <el-icon><component :is="categoryIcon(cat.name)" /></el-icon>
-              <span class="cat-nav-name">{{ cat.name }}</span>
-              <span class="cat-nav-count">{{ cat.count }}</span>
-            </button>
+          <aside class="market-cat-sider" :class="{ collapsed: catSiderCollapsed }">
+            <div class="cat-sider-header">
+              <span v-if="!catSiderCollapsed" class="cat-header-title">接口分类大全</span>
+              <button
+                type="button"
+                class="cat-collapse-btn"
+                :title="catSiderCollapsed ? '展开分类栏' : '收起分类栏'"
+                :aria-label="catSiderCollapsed ? '展开分类栏' : '收起分类栏'"
+                :aria-expanded="!catSiderCollapsed"
+                aria-controls="market-category-navigation"
+                @click="toggleCatSider"
+              >
+                <el-icon><component :is="catSiderCollapsed ? DArrowRight : DArrowLeft" /></el-icon>
+              </button>
+            </div>
+            <div id="market-category-navigation" class="cat-sider-scroll">
+              <button
+                type="button"
+                class="cat-nav-item"
+                :class="{ active: selectedCategory === '' && quickFilter === 'NONE' }"
+                :title="`所有接口 (${totalCatalogCount})`"
+                @click="selectMarketCategory('')"
+              >
+                <el-icon><Grid /></el-icon>
+                <span class="cat-nav-name">所有接口</span>
+                <span class="cat-nav-count">{{ totalCatalogCount }}</span>
+              </button>
+              <button
+                v-for="cat in catalogCategories"
+                :key="cat.name"
+                type="button"
+                class="cat-nav-item"
+                :class="{ active: selectedCategory === cat.name && quickFilter === 'NONE' }"
+                :title="catSiderCollapsed ? `${cat.name} (${cat.count})` : (cat.description || cat.name)"
+                @click="selectMarketCategory(cat.name)"
+              >
+                <el-icon><component :is="categoryIcon(cat.name)" /></el-icon>
+                <span class="cat-nav-name">{{ cat.name }}</span>
+                <span class="cat-nav-count">{{ cat.count }}</span>
+              </button>
 
-            <div class="cat-section-title" style="margin-top: 18px">快捷筛选</div>
-            <button
-              type="button"
-              class="cat-nav-item"
-              :class="{ active: quickFilter === 'OPEN_ONLY' }"
-              @click="selectQuickFilter('OPEN_ONLY')"
-            >
-              <el-icon><Compass /></el-icon>
-              <span class="cat-nav-name">自动审批接口</span>
-            </button>
-            <button
-              type="button"
-              class="cat-nav-item"
-              :class="{ active: quickFilter === 'SUBSCRIBED_ONLY' }"
-              @click="selectQuickFilter('SUBSCRIBED_ONLY')"
-            >
-              <el-icon><Star /></el-icon>
-              <span class="cat-nav-name">我已订阅接口</span>
-              <span class="cat-nav-count">{{ subscribedVersionIds.size }}</span>
-            </button>
+              <div class="cat-divider" />
+              <div class="cat-section-title" style="margin-top: 14px">快捷筛选</div>
+              <button
+                type="button"
+                class="cat-nav-item"
+                :class="{ active: quickFilter === 'OPEN_ONLY' }"
+                title="自动审批接口"
+                @click="selectQuickFilter('OPEN_ONLY')"
+              >
+                <el-icon><Compass /></el-icon>
+                <span class="cat-nav-name">自动审批接口</span>
+              </button>
+              <button
+                type="button"
+                class="cat-nav-item"
+                :class="{ active: quickFilter === 'SUBSCRIBED_ONLY' }"
+                :title="`我已订阅接口 (${subscribedVersionIds.size})`"
+                @click="selectQuickFilter('SUBSCRIBED_ONLY')"
+              >
+                <el-icon><Star /></el-icon>
+                <span class="cat-nav-name">我已订阅接口</span>
+                <span class="cat-nav-count">{{ subscribedVersionIds.size }}</span>
+              </button>
+            </div>
           </aside>
 
           <!-- Right Marketplace Search Bar + Responsive API Card Grid -->
@@ -979,17 +1002,97 @@ onBeforeUnmount(() => {
 /* --- Modern API Marketplace Lobby (Left Category Sider + Card Grid) --- */
 .market-layout {
   display: grid;
-  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-columns: 224px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+  transition: grid-template-columns 0.2s ease;
+}
+.market-layout.cat-collapsed {
+  grid-template-columns: 56px minmax(0, 1fr);
 }
 .market-cat-sider {
   position: sticky;
   top: 0;
+  max-height: calc(100vh - var(--app-header-height) - 32px);
+  display: flex;
+  flex-direction: column;
   background: #fff;
   border: 1px solid #edf0f5;
   border-radius: 10px;
-  padding: 14px 10px;
+  overflow: hidden;
+}
+.cat-sider-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 12px 10px 10px 14px;
+  border-bottom: 1px solid #f2f4f7;
+}
+.market-cat-sider.collapsed .cat-sider-header {
+  justify-content: center;
+  padding: 10px 6px;
+}
+.cat-header-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-text-color-secondary);
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+}
+.cat-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.cat-collapse-btn:hover {
+  background: #f0f5ff;
+  color: #1677ff;
+}
+.cat-sider-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: #d9dfe9 transparent;
+}
+.market-cat-sider.collapsed .cat-sider-scroll {
+  padding: 8px 6px 12px;
+}
+.cat-sider-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.cat-sider-scroll::-webkit-scrollbar-thumb {
+  background: #d9dfe9;
+  border-radius: 4px;
+}
+.cat-sider-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cat-divider {
+  display: none;
+  height: 1px;
+  margin: 10px 6px;
+  background: #edf0f5;
+}
+.market-cat-sider.collapsed .cat-divider {
+  display: block;
+}
+.market-cat-sider.collapsed .cat-section-title,
+.market-cat-sider.collapsed .cat-nav-name,
+.market-cat-sider.collapsed .cat-nav-count {
+  display: none;
 }
 .cat-section-title {
   padding: 4px 12px 8px;
@@ -1014,6 +1117,11 @@ onBeforeUnmount(() => {
   transition: all 0.15s;
   position: relative;
   text-align: left;
+}
+.market-cat-sider.collapsed .cat-nav-item {
+  justify-content: center;
+  padding: 10px 0;
+  gap: 0;
 }
 .cat-nav-item:hover { background: #f5f8ff; color: #1677ff; }
 .cat-nav-item.active {
@@ -1192,13 +1300,38 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 900px) {
-  .market-layout, .detail-split, .split-workbench { grid-template-columns: minmax(0, 1fr); }
+  .market-layout, .market-layout.cat-collapsed, .detail-split, .split-workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .market-cat-sider {
-    position: static; display: flex; gap: 6px; overflow-x: auto; padding: 10px;
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  .cat-sider-header, .cat-section-title, .cat-divider,
+  .market-cat-sider.collapsed .cat-divider {
+    display: none;
+  }
+  .cat-sider-scroll, .market-cat-sider.collapsed .cat-sider-scroll {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: visible;
+    padding: 10px;
     scrollbar-width: thin;
   }
-  .cat-section-title { display: none; }
-  .cat-nav-item { flex: none; width: auto; margin: 0; white-space: nowrap; }
+  .cat-nav-item, .market-cat-sider.collapsed .cat-nav-item {
+    flex: none;
+    width: auto;
+    margin: 0;
+    padding: 8px 12px;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .market-cat-sider.collapsed .cat-nav-name,
+  .market-cat-sider.collapsed .cat-nav-count {
+    display: inline;
+  }
   .cat-nav-item.active::before { display: none; }
   .cat-nav-name { flex: none; }
   .subscribe-card { position: static; }

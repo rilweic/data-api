@@ -5,10 +5,11 @@ import { storeToRefs } from 'pinia'
 import { useRoute, useRouter } from 'vue-router'
 import { consoleApi } from '@/api'
 import { useSessionStore } from '@/stores/session'
+import { usePersistentFlag } from '@/composables/usePersistentFlag'
 
 const route = useRoute()
 const router = useRouter()
-const collapsed = ref(localStorage.getItem('data-api-sider-collapsed') === '1')
+const { value: collapsed, toggle: toggleCollapsed } = usePersistentFlag('data-api-sider-collapsed')
 const mobileNavOpen = ref(false)
 const session = useSessionStore()
 const { currentWorkspaceId } = storeToRefs(session)
@@ -74,8 +75,7 @@ function toggle() {
     mobileNavOpen.value = false
     return
   }
-  collapsed.value = !collapsed.value
-  localStorage.setItem('data-api-sider-collapsed', collapsed.value ? '1' : '0')
+  toggleCollapsed()
 }
 
 function changeWorkspace(id: number) {

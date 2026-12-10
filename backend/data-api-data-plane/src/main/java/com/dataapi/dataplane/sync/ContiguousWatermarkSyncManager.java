@@ -263,9 +263,15 @@ public class ContiguousWatermarkSyncManager {
             case "API_VERSION" -> {
                 Map<Long, ApiVersion> versions = new HashMap<>(cur.getApiVersionsById());
                 Map<Long, DataApi> apis = new HashMap<>(cur.getApisById());
+                ApiVersion previous = versions.get(targetId);
                 ApiVersion ver = apiVersionMapper.selectById(targetId);
                 if (ver == null || "DELETE".equals(operation)) {
                     versions.remove(targetId);
+                    Long affectedApiId = ver != null ? ver.getApiId() : previous != null ? previous.getApiId() : null;
+                    if (affectedApiId != null && versions.values().stream()
+                            .noneMatch(version -> affectedApiId.equals(version.getApiId()))) {
+                        apis.remove(affectedApiId);
+                    }
                 } else {
                     versions.put(targetId, ver);
                     DataApi api = dataApiMapper.selectById(ver.getApiId());

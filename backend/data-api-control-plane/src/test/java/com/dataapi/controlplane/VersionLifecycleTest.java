@@ -8,15 +8,19 @@ import com.dataapi.controlplane.service.DataApiService;
 import com.dataapi.controlplane.service.DatasourceService;
 import com.dataapi.controlplane.service.SchemaDriftService;
 import com.dataapi.controlplane.service.SubscriptionService;
+import com.dataapi.controlplane.sync.TransactionalSyncPublisher;
 import com.dataapi.datasource.model.DatasourceModels.BudgetConfig;
 import com.dataapi.datasource.model.DatasourceModels.EndpointConfig;
 import com.dataapi.domain.entity.*;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
@@ -43,6 +47,8 @@ class VersionLifecycleTest {
     @Autowired private SchemaDriftService schemaDriftService;
     @Autowired private AccessLogPartitionMaintenance partitionMaintenance;
     @Autowired private JdbcTemplate jdbcTemplate;
+    @Autowired private TransactionalSyncPublisher syncPublisher;
+    @Autowired private PlatformTransactionManager transactionManager;
 
     @Test
     void draftsRemainEditableAndPublishedVersionsFollowLifecycle() {
@@ -317,5 +323,43 @@ class VersionLifecycleTest {
                 "/console-api/v1/workspaces/" + workspaceId + "/members", HttpMethod.GET,
                 new HttpEntity<>(headers), Map.class);
         assertThat(afterRestore.getBody().get("data").toString()).contains(username).contains("VIEWER");
+    }
+
+    @AfterEach
+    void cleanupSyntheticMarketplaceData() {
+        new TransactionTemplate(transactionManager).executeWithoutResult(
+                status -> cleanupSyntheticMarketplaceDataInTransaction());
+    }
+
+    private void cleanupSyntheticMarketplaceDataInTransaction() {
+        List<Long> apiIds = jdbcTemplate.queryForList("""
+                SELECT id FROM data_api
+                WHERE code LIKE 'lifecycle\\_api\\_%'
+                   OR code LIKE 'concurrent\\_api\\_%'
+                   OR code LIKE 'category\\_api\\_%'
+                   OR code LIKE 'cross\\_schema\\_api\\_%'
+                """, Long.class);
+        for (Long apiId : apiIds) {
+            jdbcTemplate.update("UPDATE data_api SET deleted = 1 WHERE id = ?", apiId);
+            List<Long> versionIds = jdbcTemplate.queryForList(
+                    "SELECT id FROM api_version WHERE api_id = ?", Long.class, apiId);
+            for (Long versionId : versionIds) {
+                jdbcTemplate.update("UPDATE api_version SET deleted = 1 WHERE id = ?", versionId);
+                syncPublisher.recordAndSchedulePublish("API_VERSION", versionId, "DELETE");
+            }
+        }
+
+        List<Long> datasourceIds = jdbcTemplate.queryForList("""
+                SELECT id FROM datasource
+                WHERE code LIKE 'lifecycle\\_ds\\_%'
+                   OR code LIKE 'concurrent\\_ds\\_%'
+                   OR code LIKE 'category\\_ds\\_%'
+                   OR code LIKE 'cross\\_schema\\_ds\\_%'
+                """, Long.class);
+        for (Long datasourceId : datasourceIds) {
+            jdbcTemplate.update("UPDATE datasource SET deleted = 1 WHERE id = ?", datasourceId);
+            syncPublisher.recordAndSchedulePublish("DATASOURCE", datasourceId, "DELETE");
+        }
+        jdbcTemplate.update("UPDATE api_category SET deleted = 1 WHERE name LIKE 'Orders\\_%'");
     }
 }
