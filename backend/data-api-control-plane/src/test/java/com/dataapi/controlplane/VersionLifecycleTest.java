@@ -199,6 +199,33 @@ class VersionLifecycleTest {
     }
 
     @Test
+    void batchUpdateCategoryUsesCanonicalNameForAllSelectedApis() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String canonical = "Orders_" + suffix;
+        dataApiService.createCategory(canonical, "batch category", 100, 1L);
+        DataApi first = dataApiService.createApi(1L, "batch_api_a_" + suffix, "Batch A", "",
+                "GET", "/batch-a-" + suffix, "RESTRICTED", 1L);
+        DataApi second = dataApiService.createApi(1L, "batch_api_b_" + suffix, "Batch B", "",
+                "GET", "/batch-b-" + suffix, "RESTRICTED", 1L);
+
+        ResponseEntity<Map> login = restTemplate.postForEntity("/console-api/auth/login",
+                Map.of("username", "admin", "password", "test-admin-password-123"), Map.class);
+        String token = (String) ((Map<String, Object>) login.getBody().get("data")).get("token");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        ResponseEntity<Map> response = restTemplate.exchange("/console-api/v1/apis/batch-category", HttpMethod.PUT,
+                new HttpEntity<>(Map.of("workspaceId", 1, "apiIds", List.of(first.getId(), second.getId()),
+                        "category", canonical.toLowerCase(Locale.ROOT)), headers), Map.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat((List<?>) response.getBody().get("data")).hasSize(2);
+        assertThat(jdbcTemplate.queryForObject("SELECT category FROM data_api WHERE id = ?", String.class, first.getId()))
+                .isEqualTo(canonical);
+        assertThat(jdbcTemplate.queryForObject("SELECT category FROM data_api WHERE id = ?", String.class, second.getId()))
+                .isEqualTo(canonical);
+    }
+
+    @Test
     void mysqlMetadataDiscoveryListsDatabasesAndDatasetsOverHttp() {
         ResponseEntity<Map> login = restTemplate.postForEntity("/console-api/auth/login",
                 Map.of("username", "admin", "password", "test-admin-password-123"), Map.class);
@@ -337,6 +364,7 @@ class VersionLifecycleTest {
                 WHERE code LIKE 'lifecycle\\_api\\_%'
                    OR code LIKE 'concurrent\\_api\\_%'
                    OR code LIKE 'category\\_api\\_%'
+                   OR code LIKE 'batch\\_api\\_%'
                    OR code LIKE 'cross\\_schema\\_api\\_%'
                 """, Long.class);
         for (Long apiId : apiIds) {

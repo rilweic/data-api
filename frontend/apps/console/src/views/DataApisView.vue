@@ -36,6 +36,10 @@ const savingCategory = ref(false)
 const datasources = ref<DatasourceItem[]>([])
 const versions = ref<ApiVersionItem[]>([])
 const selectedApi = ref<DataApiItem | null>(null)
+const selectedApiIds = ref<number[]>([])
+const batchCategory = ref('')
+const batchUpdating = ref(false)
+const apiTableRef = ref()
 const selectedVersionId = ref<number | 'new' | null>(null)
 const keyword = ref('')
 const showCreateApiPanel = ref(false)
@@ -215,6 +219,31 @@ async function updateSelectedApiCategory(newCat: string) {
   ElMessage.success(`已更新接口分类为「${selectedApi.value?.category || '未分类'}」`)
   await loadApis()
 }
+
+function clearBatchSelection() {
+  selectedApiIds.value = []
+  apiTableRef.value?.clearSelection()
+}
+
+async function batchUpdateCategory() {
+  if (!selectedApiIds.value.length || !batchCategory.value.trim()) return
+  batchUpdating.value = true
+  try {
+    const { data } = await consoleApi.put('/v1/apis/batch-category', {
+      workspaceId: session.currentWorkspaceId,
+      apiIds: selectedApiIds.value,
+      category: batchCategory.value.trim(),
+    })
+    ElMessage.success(`已将 ${data.data?.length || selectedApiIds.value.length} 个 API 归类到「${batchCategory.value.trim()}」`)
+    batchCategory.value = ''
+    clearBatchSelection()
+    await loadApis()
+  } finally {
+    batchUpdating.value = false
+  }
+}
+
+watch(filteredApis, clearBatchSelection)
 
 async function createApi() {
   if (!apiForm.code.trim() || !apiForm.name.trim() || !apiForm.apiPath.trim()) {
@@ -650,7 +679,26 @@ onBeforeRouteLeave(() => confirmDiscard())
         </el-form>
       </div>
 
-      <el-table :data="filteredApis" class="clickable" @row-click="openWorkbench" empty-text="暂无 Data API">
+      <div v-if="selectedApiIds.length" class="batch-category-bar">
+        <span>已选 <strong>{{ selectedApiIds.length }}</strong> 个 API</span>
+        <el-select
+          v-model="batchCategory"
+          filterable
+          allow-create
+          default-first-option
+          placeholder="批量归类到分类"
+          style="width: 220px"
+        >
+          <el-option v-for="cat in categoryOptions" :key="cat" :value="cat" :label="cat" />
+        </el-select>
+        <el-button type="primary" :loading="batchUpdating" :disabled="!batchCategory.trim()" @click="batchUpdateCategory">
+          批量归类
+        </el-button>
+        <el-button link :disabled="batchUpdating" @click="clearBatchSelection">取消选择</el-button>
+      </div>
+      <el-table ref="apiTableRef" :data="filteredApis" class="clickable" @row-click="openWorkbench" empty-text="暂无 Data API"
+        @selection-change="(rows: DataApiItem[]) => { selectedApiIds = rows.map((row) => row.id) }">
+        <el-table-column v-if="session.canDevelopCurrentWorkspace" type="selection" width="44" />
         <el-table-column prop="code" label="编码" width="160" />
         <el-table-column prop="name" label="名称" min-width="170" />
         <el-table-column prop="category" label="分类" width="120">
@@ -979,6 +1027,10 @@ onBeforeRouteLeave(() => confirmDiscard())
 .api-category-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .api-category-main .cat-manager-box,
 .api-category-main .inline-create-box { margin-bottom: 0; }
+.batch-category-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; background: #f0f7ff; border: 1px solid #bae0ff; border-radius: 8px;
+}
 @media (max-width: 900px) {
   .api-category-layout, .api-category-layout.cat-collapsed { grid-template-columns: minmax(0, 1fr); }
 }

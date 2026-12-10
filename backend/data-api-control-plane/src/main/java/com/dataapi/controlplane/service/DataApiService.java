@@ -170,6 +170,26 @@ public class DataApiService {
     }
 
     @Transactional(rollbackFor = Exception.class)
+    public List<DataApi> batchUpdateCategory(List<Long> apiIds, Long workspaceId, String category, Long operatorId) {
+        if (apiIds == null || apiIds.isEmpty() || apiIds.size() > 200) {
+            throw new BusinessException(ErrorCode.PARAM_INVALID, "批量归类每次支持 1 到 200 个 API");
+        }
+        String normalizedCategory = ensureCategoryExists(normalizeCategoryName(category), operatorId);
+        List<DataApi> updated = new ArrayList<>();
+        for (Long apiId : apiIds) {
+            DataApi api = requireApi(apiId);
+            if (!workspaceId.equals(api.getWorkspaceId())) {
+                throw new BusinessException(ErrorCode.PARAM_INVALID, "批量归类的 API 必须属于同一个 Workspace");
+            }
+            dataApiMapper.update(null, new LambdaUpdateWrapper<DataApi>()
+                    .eq(DataApi::getId, apiId)
+                    .set(DataApi::getCategory, normalizedCategory));
+            updated.add(requireApi(apiId));
+        }
+        return updated;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
     public DataApi updateApiMetadata(Long apiId, String name, String description, String httpMethod, String apiPath) {
         return updateApiMetadata(apiId, name, description, null, httpMethod, apiPath, null);
     }

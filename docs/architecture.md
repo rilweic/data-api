@@ -366,6 +366,7 @@ flowchart LR
 - **认证与账号**（`/console-api/auth/**`, `/portal-api/auth/**`）：`Sa-Token` 登录/登出、角色查询，预留 `SsoAuthenticator` SPI。
 - **管理台接口（`/console-api/v1/**`）**：`Physical Endpoints`、`Workspaces & Members`、`Datasources & Datasets`（发布引用后冻结物理库/库名与白名单扩张，支持收紧白名单并自动联动缓存失效）、`Data APIs & Versions`（冻结路由、版本绑定数据源、脱敏 Dry-Run、发布/废弃/下线、清缓存）、`Governance`、`Observability`。
   - 管理端 `Consumer App` 列表仅包含调用方在授权 Workspace 内 Data API 上拥有 Subscription 的应用；`Physical Endpoint` 列表仅包含授权 Workspace 内 Datasource 实际引用的实例。SUPER_ADMIN 未指定 Workspace 时可看全量；无 Workspace 开发者只能得到空列表，指定未加入的 Workspace 返回 403。
+  - Data API 列表支持复选并批量归类，每次 1～200 个且必须属于同一 Workspace；后端在单个事务内校验角色并统一使用分类正式名称，支持选择已有分类或创建新分类，不改变 API Version 的查询契约。
 - **自助门户接口（`/portal-api/v1/**`）**：按版本展示的 API 市场、OpenAPI 3.0 导出与多语言示例、`Consumer App` 与多凭证轮换/吊销、版本级 `Subscription` 申请与配额监控。
 
 ---

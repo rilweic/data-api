@@ -46,6 +46,13 @@ public class ConsoleDataApiController {
     }
 
     @Data
+    public static class BatchUpdateCategoryReq {
+        private Long workspaceId;
+        private List<Long> apiIds;
+        private String category;
+    }
+
+    @Data
     public static class CreateCategoryReq {
         private String name;
         private String description;
@@ -107,6 +114,16 @@ public class ConsoleDataApiController {
         SysUser user = authz.requireApiRole(apiId, AuthorizationService.DEV_OR_ADMIN);
         return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.updateApiMetadata(
                 apiId, req.getName(), req.getDescription(), req.getCategory(), req.getHttpMethod(), req.getApiPath(), user.getId()));
+    }
+
+    @PutMapping("/apis/batch-category")
+    public ApiResponse<List<DataApi>> batchUpdateCategory(@RequestBody BatchUpdateCategoryReq req) {
+        SysUser user = authz.requireWorkspaceRole(req.getWorkspaceId(), AuthorizationService.DEV_OR_ADMIN);
+        if (req.getApiIds() != null) {
+            req.getApiIds().forEach(apiId -> authz.requireApiRole(apiId, AuthorizationService.DEV_OR_ADMIN));
+        }
+        return ApiResponse.ok(UUID.randomUUID().toString(), dataApiService.batchUpdateCategory(
+                req.getApiIds(), req.getWorkspaceId(), req.getCategory(), user.getId()));
     }
 
     @GetMapping("/apis/{apiId}/versions")
