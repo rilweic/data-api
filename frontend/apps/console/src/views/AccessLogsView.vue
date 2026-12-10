@@ -78,8 +78,8 @@ watch(pageSize, () => search(true))
     <template #header>调用日志审计</template>
     <el-form :inline="true" :model="query" class="filters">
       <el-form-item label="时间范围">
-        <el-date-picker v-model="timeRange" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间"
-          value-format="YYYY-MM-DDTHH:mm:ss" style="width: 340px" />
+        <el-date-picker v-model="timeRange" class="time-range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间"
+          value-format="YYYY-MM-DDTHH:mm:ss" />
       </el-form-item>
       <el-form-item label="Request ID"><el-input v-model="query.requestId" placeholder="req_..." clearable /></el-form-item>
       <el-form-item label="AppKey"><el-input v-model="query.appKey" placeholder="ak_..." clearable /></el-form-item>
@@ -121,11 +121,14 @@ watch(pageSize, () => search(true))
       <el-table-column prop="totalLatencyMs" label="总耗时(ms)" width="100" />
       <el-table-column prop="queryLatencyMs" label="查询(ms)" width="90" />
       <el-table-column prop="rowCount" label="行数" width="75" />
+      <el-table-column label="操作" width="80" fixed="right">
+        <template #default="{ row }"><el-button link type="primary" @click.stop="detail = row">详情</el-button></template>
+      </el-table-column>
     </el-table>
     <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :total="total"
       :page-sizes="[20, 50, 100, 200]" layout="total, sizes, prev, pager, next" @current-change="search()" />
 
-    <el-drawer :model-value="Boolean(detail)" :with-header="false" size="520px" @close="detail = null">
+    <el-drawer :model-value="Boolean(detail)" :with-header="false" size="min(520px, 100vw)" @close="detail = null">
       <template v-if="detail">
         <el-descriptions :column="1" border title="调用日志详情">
           <el-descriptions-item label="Request ID">{{ detail.requestId }}</el-descriptions-item>
@@ -146,5 +149,10 @@ watch(pageSize, () => search(true))
 
 <style scoped>
 .filters { row-gap: 4px; }
+.time-range { width: 340px; }
 .clickable :deep(tbody tr) { cursor: pointer; }
+@media (max-width: 720px) {
+  .filters :deep(.el-form-item), .filters :deep(.el-form-item__content) { width: 100%; margin-right: 0; }
+  .filters :deep(.el-input), .filters :deep(.el-select), .filters :deep(.el-input-number), .time-range { width: 100% !important; }
+}
 </style>

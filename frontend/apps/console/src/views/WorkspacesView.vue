@@ -107,7 +107,7 @@ watch(() => session.currentWorkspaceId, loadMembers, { immediate: true })
         <el-form-item label="空间编码"><el-input v-model="workspaceForm.code" placeholder="crm" /></el-form-item>
         <el-form-item label="空间名称"><el-input v-model="workspaceForm.name" placeholder="客户域" /></el-form-item>
         <el-form-item label="说明"><el-input v-model="workspaceForm.description" /></el-form-item>
-        <el-button type="primary" :loading="saving" @click="createWorkspace">创建空间</el-button>
+        <el-form-item class="form-actions"><el-button type="primary" :loading="saving" @click="createWorkspace">创建空间</el-button></el-form-item>
       </el-form>
     </el-card>
 
@@ -122,7 +122,7 @@ watch(() => session.currentWorkspaceId, loadMembers, { immediate: true })
             <el-option value="VIEWER" label="只读成员" />
           </el-select>
         </el-form-item>
-        <el-button type="primary" :loading="saving" @click="addMember">添加或更新成员</el-button>
+        <el-form-item class="form-actions"><el-button type="primary" :loading="saving" @click="addMember">添加或更新成员</el-button></el-form-item>
       </el-form>
       <el-table v-loading="loading" :data="members" empty-text="暂无成员或无权查看">
         <el-table-column prop="username" label="用户名" min-width="150" />
@@ -141,7 +141,7 @@ watch(() => session.currentWorkspaceId, loadMembers, { immediate: true })
         <el-form-item label="姓名"><el-input v-model="userForm.displayName" /></el-form-item>
         <el-form-item label="邮箱"><el-input v-model="userForm.email" /></el-form-item>
         <el-form-item label="初始密码"><el-input v-model="userForm.password" type="password" show-password /></el-form-item>
-        <el-button type="primary" :loading="saving" @click="createUser">创建用户</el-button>
+        <el-form-item class="form-actions"><el-button type="primary" :loading="saving" @click="createUser">创建用户</el-button></el-form-item>
       </el-form>
     </el-card>
   </div>
@@ -150,4 +150,8 @@ watch(() => session.currentWorkspaceId, loadMembers, { immediate: true })
 <style scoped>
 .workspace-page { display: flex; flex-direction: column; gap: 16px; }
 .el-form-inline { row-gap: 8px; }
+.form-actions { margin-left: auto; }
+@media (max-width: 720px) {
+  .form-actions { margin-left: 0; }
+}
 </style>

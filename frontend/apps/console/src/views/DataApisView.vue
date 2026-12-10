@@ -619,8 +619,8 @@ onBeforeRouteLeave(() => confirmDiscard())
             <span class="title-lg">Data API 列表</span>
             <span class="sub-hint">点击任意行进入全页版本设计与实时脱敏调试工作台</span>
           </div>
-          <div style="display: flex; gap: 8px">
-            <el-input v-model="keyword" placeholder="搜索名称 / 编码 / 路径" clearable :prefix-icon="Search" style="width: 240px" />
+          <div class="card-actions">
+            <el-input v-model="keyword" class="list-search" placeholder="搜索名称 / 编码 / 路径" clearable :prefix-icon="Search" />
             <el-button type="primary" :icon="Plus" :disabled="!session.canDevelopCurrentWorkspace" @click="showCreateApiPanel = !showCreateApiPanel">
               {{ showCreateApiPanel ? '收起新建表单' : '新建 Data API' }}
             </el-button>
@@ -640,15 +640,17 @@ onBeforeRouteLeave(() => confirmDiscard())
           @toggle-collapse="toggleCatSider"
         >
           <template v-if="session.canDevelopCurrentWorkspace" #quick-filters>
-            <el-button v-if="!showCreateCategoryPanel" plain :icon="Plus" @click="showCreateCategoryPanel = true">
-              新增分类
-            </el-button>
-            <div v-else class="cat-inline-add">
-              <el-input v-model="newCategoryForm.name" placeholder="新分类名称" @keyup.enter="addCategory" />
-              <el-input v-model="newCategoryForm.description" placeholder="分类简介（可选）" @keyup.enter="addCategory" />
-              <div class="cat-inline-add-actions">
-                <el-button type="primary" :loading="savingCategory" @click="addCategory">确认新增</el-button>
-                <el-button link :disabled="savingCategory" @click="cancelCreateCategory">取消</el-button>
+            <div class="category-management">
+              <el-button v-if="!showCreateCategoryPanel" plain :icon="Plus" @click="showCreateCategoryPanel = true">
+                新增分类
+              </el-button>
+              <div v-else class="cat-inline-add">
+                <el-input v-model="newCategoryForm.name" placeholder="新分类名称" @keyup.enter="addCategory" />
+                <el-input v-model="newCategoryForm.description" placeholder="分类简介（可选）" @keyup.enter="addCategory" />
+                <div class="cat-inline-add-actions">
+                  <el-button type="primary" :loading="savingCategory" @click="addCategory">确认新增</el-button>
+                  <el-button link :disabled="savingCategory" @click="cancelCreateCategory">取消</el-button>
+                </div>
               </div>
             </div>
           </template>
@@ -718,7 +720,7 @@ onBeforeRouteLeave(() => confirmDiscard())
                 <el-option value="OPEN" label="OPEN（自动审批）" />
               </el-select>
             </el-form-item>
-            <el-form-item label="说明" style="grid-column: span 3"><el-input v-model="apiForm.description" placeholder="可选，接口用途说明" /></el-form-item>
+            <el-form-item label="说明" class="full-width"><el-input v-model="apiForm.description" placeholder="可选，接口用途说明" /></el-form-item>
           </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px">
             <el-button @click="showCreateApiPanel = false">取消</el-button>
@@ -824,7 +826,7 @@ onBeforeRouteLeave(() => confirmDiscard())
           </div>
         </div>
 
-        <div style="display: flex; gap: 8px">
+        <div class="card-actions">
           <el-button v-if="versionEditable && session.canDevelopCurrentWorkspace" type="primary" :loading="savingVersion" @click="createVersion">
             保存草稿版本
           </el-button>
@@ -1052,6 +1054,8 @@ onBeforeRouteLeave(() => confirmDiscard())
 
 <style scoped>
 .card-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.list-search { width: 240px; }
 .title-lg { font-weight: 600; font-size: 16px; }
 .title-md { font-weight: 600; font-size: 15px; }
 .sub-hint { margin-left: 10px; font-size: 12px; color: var(--el-text-color-secondary); }
@@ -1081,14 +1085,22 @@ onBeforeRouteLeave(() => confirmDiscard())
 @media (max-width: 900px) {
   .api-category-layout, .api-category-layout.cat-collapsed { grid-template-columns: minmax(0, 1fr); }
 }
+@media (max-width: 600px) {
+  .card-actions, .list-search { width: 100%; }
+  .card-actions .el-button { flex: 1; }
+  .wb-topbar .card-actions .el-button { flex: none; }
+  .sub-hint { display: block; margin: 4px 0 0; }
+  .section-head { align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+}
 .cat-inline-add { display: flex; flex-direction: column; gap: 8px; }
 .cat-inline-add .el-button { margin: 0; }
 .cat-inline-add-actions { display: flex; gap: 8px; }
 .create-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
+.full-width { grid-column: 1 / -1; }
 .workbench-page { display: flex; flex-direction: column; gap: 14px; }
 .version-pills { display: flex; gap: 6px; flex-wrap: wrap; }
 .wb-split { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; align-items: start; }
-.meta-grid { display: grid; grid-template-columns: 1fr 2fr 1.6fr 1.2fr; gap: 0 12px; }
+.meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
 .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px; font-weight: 500; }
 .code-input :deep(textarea) { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
 .result-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }

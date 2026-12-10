@@ -16,6 +16,7 @@ const loading = ref(false)
 const chartEl = ref<HTMLDivElement | null>(null)
 echarts.use([BarChart, LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 let chartInstance: echarts.ECharts | null = null
+let chartResizeObserver: ResizeObserver | null = null
 const editingEndpoint = ref<PhysicalEndpoint | null>(null)
 const endpointForm = reactive({
   maxClusterConcurrent: 40, maxClusterQps: 500, dryRunMaxConcurrent: 4,
@@ -48,6 +49,8 @@ function renderChart(data: ObservabilityOverview) {
   if (!chartEl.value) return
   if (!chartInstance) {
     chartInstance = echarts.init(chartEl.value)
+    chartResizeObserver = new ResizeObserver(() => chartInstance?.resize())
+    chartResizeObserver.observe(chartEl.value)
   }
   chartInstance.setOption({
     tooltip: { trigger: 'axis' },
@@ -85,12 +88,10 @@ async function load() {
 }
 
 const refreshTimer = window.setInterval(load, 60000)
-const resizeChart = () => chartInstance?.resize()
-window.addEventListener('resize', resizeChart)
 watch(() => session.currentWorkspaceId, load, { immediate: true })
 onBeforeUnmount(() => {
   window.clearInterval(refreshTimer)
-  window.removeEventListener('resize', resizeChart)
+  chartResizeObserver?.disconnect()
   chartInstance?.dispose()
 })
 </script>
@@ -98,37 +99,37 @@ onBeforeUnmount(() => {
 <template>
   <div class="page">
     <el-row :gutter="16">
-      <el-col :span="4">
+      <el-col :xs="12" :sm="8" :lg="4">
         <el-card shadow="never">
           <div class="kpi-label">近 30 分钟请求</div>
           <div class="kpi-value">{{ overview?.totalRequests30m ?? 0 }}</div>
         </el-card>
       </el-col>
-      <el-col :span="4">
+      <el-col :xs="12" :sm="8" :lg="4">
         <el-card shadow="never">
           <div class="kpi-label">429 限流拦截</div>
           <div class="kpi-value warn">{{ overview?.totalRateLimited30m ?? 0 }}</div>
         </el-card>
       </el-col>
-      <el-col :span="4">
+      <el-col :xs="12" :sm="8" :lg="4">
         <el-card shadow="never">
           <div class="kpi-label">熔断 / 超时</div>
           <div class="kpi-value danger">{{ overview?.totalCircuitOrTimeout30m ?? 0 }}</div>
         </el-card>
       </el-col>
-      <el-col :span="4">
+      <el-col :xs="12" :sm="8" :lg="4">
         <el-card shadow="never">
           <div class="kpi-label">已发布 API 版本</div>
           <div class="kpi-value primary">{{ overview?.publishedVersionCount ?? 0 }}</div>
         </el-card>
       </el-col>
-      <el-col :span="4">
+      <el-col :xs="12" :sm="8" :lg="4">
         <el-card shadow="never">
           <div class="kpi-label">待审批订阅</div>
           <div class="kpi-value">{{ overview?.pendingSubscriptions ?? 0 }}</div>
         </el-card>
       </el-col>
-      <el-col :span="4">
+      <el-col :xs="12" :sm="8" :lg="4">
         <el-card shadow="never">
           <div class="kpi-label">Schema 漂移告警</div>
           <div class="kpi-value" :class="{ danger: (overview?.driftedApis ?? 0) > 0 }">
@@ -141,7 +142,7 @@ onBeforeUnmount(() => {
     <el-card shadow="never" style="margin-top: 16px">
       <template #header>
         <div class="card-bar">
-          <span>数据面实时流量与耗时趋势（近 30 分钟 · Redis 分钟级聚合）</span>
+          <span>流量与耗时趋势 <span class="card-subtitle">近 30 分钟 · Redis 分钟级聚合</span></span>
           <el-button link type="primary" @click="load">刷新</el-button>
         </div>
       </template>
@@ -166,24 +167,35 @@ onBeforeUnmount(() => {
           <template #default="{ row }"><el-button link type="primary" @click="editEndpoint(row)">调整</el-button></template>
         </el-table-column>
       </el-table>
-      <el-form v-if="editingEndpoint && session.isSuperAdmin" :model="endpointForm" inline style="margin-top: 16px">
+      <el-form v-if="editingEndpoint && session.isSuperAdmin" :model="endpointForm" inline class="endpoint-editor">
         <el-form-item label="硬并发"><el-input-number v-model="endpointForm.maxClusterConcurrent" :min="1" /></el-form-item>
         <el-form-item label="QPS"><el-input-number v-model="endpointForm.maxClusterQps" :min="1" /></el-form-item>
         <el-form-item label="Dry-Run 并发"><el-input-number v-model="endpointForm.dryRunMaxConcurrent" :min="1" /></el-form-item>
         <el-form-item label="源端上限(ms)"><el-input-number v-model="endpointForm.maxQueryExecutionMs" :min="1000" /></el-form-item>
-        <el-form-item label="状态"><el-select v-model="endpointForm.status" style="width: 130px"><el-option value="ENABLED" /><el-option value="DISABLED" /></el-select></el-form-item>
-        <el-button type="primary" @click="saveEndpoint">保存</el-button>
-        <el-button @click="editingEndpoint = null">取消</el-button>
+        <el-form-item label="状态"><el-select v-model="endpointForm.status" style="width: 130px"><el-option value="ENABLED" label="启用" /><el-option value="DISABLED" label="停用" /></el-select></el-form-item>
+        <el-form-item class="form-actions">
+          <el-button type="primary" @click="saveEndpoint">保存</el-button>
+          <el-button @click="editingEndpoint = null">取消</el-button>
+        </el-form-item>
       </el-form>
     </el-card>
   </div>
 </template>
 
 <style scoped>
-.card-bar { display: flex; justify-content: space-between; align-items: center; }
+.card-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.card-subtitle { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; color: var(--el-text-color-secondary); }
 .kpi-label { font-size: 13px; color: var(--el-text-color-secondary); margin-bottom: 6px; }
-.kpi-value { font-size: 24px; font-weight: 600; color: var(--el-text-color-primary); }
+.kpi-value { font-size: 28px; line-height: 1.25; font-weight: 600; color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; }
+:deep(.el-row) { row-gap: 16px; }
+:deep(.el-col) { margin-bottom: 0; }
 .kpi-value.primary { color: #1677ff; }
-.kpi-value.warn { color: #faad14; }
+.kpi-value.warn { color: #d48806; }
 .kpi-value.danger { color: #ff4d4f; }
+.endpoint-editor { margin-top: 16px; padding: 16px 16px 0; background: #fafcff; border: 1px solid #e6effa; border-radius: 8px; }
+.endpoint-editor .form-actions { margin-left: auto; }
+@media (max-width: 600px) {
+  .card-bar { align-items: flex-start; }
+  .endpoint-editor .form-actions { margin-left: 0; }
+}
 </style>

@@ -210,9 +210,14 @@ function resetRateLimit() {
 }
 
 async function submitRateLimit() {
-  await consoleApi.put('/v1/governance/rate-limits', rlForm)
-  ElMessage.success('QPS 限流策略已生效并热同步')
-  await loadAll()
+  saving.value = true
+  try {
+    await consoleApi.put('/v1/governance/rate-limits', rlForm)
+    ElMessage.success('QPS 限流策略已生效并热同步')
+    await loadAll()
+  } finally {
+    saving.value = false
+  }
 }
 
 function editCircuitBreaker(row: CircuitBreakerPolicyItem) {
@@ -261,9 +266,14 @@ async function submitCircuitBreaker() {
     slowCallRateThreshold: cbForm.targetType === 'DATA_API' ? cbForm.slowCallRateThreshold : null,
     slowCallDurationMs: cbForm.targetType === 'DATA_API' ? cbForm.slowCallDurationMs : null,
   }
-  await consoleApi.put('/v1/governance/circuit-breakers', payload)
-  ElMessage.success(cbForm.enabled ? '熔断策略已生效' : '熔断策略已显式禁用（不再回退默认阈值或兜底）')
-  await loadAll()
+  saving.value = true
+  try {
+    await consoleApi.put('/v1/governance/circuit-breakers', payload)
+    ElMessage.success(cbForm.enabled ? '熔断策略已生效' : '熔断策略已显式禁用（不再回退默认阈值或兜底）')
+    await loadAll()
+  } finally {
+    saving.value = false
+  }
 }
 
 watch(() => session.currentWorkspaceId, loadAll, { immediate: true })
@@ -326,6 +336,9 @@ watch(() => cbForm.targetType, () => {
                 </el-tag>
               </template>
             </el-table-column>
+            <el-table-column label="操作" width="80" fixed="right">
+              <template #default="{ row }"><el-button link type="primary" @click.stop="selectSubscription(row)">{{ row.status === 'PENDING' ? '审批' : '查看' }}</el-button></template>
+            </el-table-column>
           </el-table>
 
           <div class="side-editor">
@@ -334,12 +347,12 @@ watch(() => cbForm.targetType, () => {
                 <span>订阅 #{{ currentSub.id }} 审批与配额核定</span>
                 <el-button size="small" plain @click="applyRequestedValues">套用申请值</el-button>
               </div>
-              <el-descriptions :column="2" size="small" border style="margin-bottom: 14px">
+              <el-descriptions :column="1" size="small" border style="margin-bottom: 14px">
                 <el-descriptions-item label="申请应用">{{ appLabel(currentSub.appId) }}</el-descriptions-item>
                 <el-descriptions-item label="API 版本">{{ apiLabel(currentSub.apiId) }} · {{ currentSub.versionTag }}</el-descriptions-item>
                 <el-descriptions-item label="申请 QPS">{{ currentSub.requestedQps ?? '未填' }}</el-descriptions-item>
                 <el-descriptions-item label="申请日配额">{{ currentSub.requestedDailyQuota ?? '未填' }}</el-descriptions-item>
-                <el-descriptions-item label="申请理由" :span="2">{{ currentSub.applyReason || '无' }}</el-descriptions-item>
+                <el-descriptions-item label="申请理由">{{ currentSub.applyReason || '无' }}</el-descriptions-item>
               </el-descriptions>
 
               <el-form :model="approveForm" label-position="top" size="default" :disabled="!session.canManageCurrentWorkspace">
@@ -404,6 +417,9 @@ watch(() => cbForm.targetType, () => {
                 <el-tag size="small" :type="row.enabled === 1 ? 'success' : 'info'">{{ row.enabled === 1 ? '启用' : '停用' }}</el-tag>
               </template>
             </el-table-column>
+            <el-table-column label="操作" width="80" fixed="right">
+              <template #default="{ row }"><el-button link type="primary" @click.stop="editRateLimit(row)">编辑</el-button></template>
+            </el-table-column>
           </el-table>
 
           <div class="side-editor">
@@ -432,7 +448,7 @@ watch(() => cbForm.targetType, () => {
                 <el-switch v-model="rlForm.enabled" active-text="启用限流" inactive-text="停用" />
               </el-form-item>
               <div style="display: flex; justify-content: flex-end">
-                <el-button type="primary" @click="submitRateLimit">保存并热同步</el-button>
+                <el-button type="primary" :loading="saving" @click="submitRateLimit">保存并热同步</el-button>
               </div>
             </el-form>
           </div>
@@ -463,6 +479,9 @@ watch(() => cbForm.targetType, () => {
               <template #default="{ row }">
                 <el-tag size="small" :type="row.enabled === 1 ? 'success' : 'info'">{{ row.enabled === 1 ? '启用' : '禁用' }}</el-tag>
               </template>
+            </el-table-column>
+            <el-table-column label="操作" width="80" fixed="right">
+              <template #default="{ row }"><el-button link type="primary" @click.stop="editCircuitBreaker(row)">编辑</el-button></template>
             </el-table-column>
           </el-table>
 
@@ -510,7 +529,7 @@ watch(() => cbForm.targetType, () => {
                 <el-switch v-model="cbForm.enabled" active-text="启用熔断" inactive-text="显式禁用（跳过熔断与降级）" />
               </el-form-item>
               <div style="display: flex; justify-content: flex-end">
-                <el-button type="primary" @click="submitCircuitBreaker">保存并热同步</el-button>
+                <el-button type="primary" :loading="saving" @click="submitCircuitBreaker">保存并热同步</el-button>
               </div>
             </el-form>
           </div>
@@ -531,6 +550,12 @@ watch(() => cbForm.targetType, () => {
   border-radius: 8px;
 }
 .editor-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 14px; font-size: 14px; }
-.quota-row { display: flex; align-items: center; gap: 12px; }
+.quota-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+.clickable :deep(tbody tr) { cursor: pointer; }
+@media (max-width: 720px) {
+  .tab-bar { align-items: flex-start; }
+  .side-editor { padding: 12px; }
+  .editor-head { align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+}
 </style>

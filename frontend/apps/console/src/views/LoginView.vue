@@ -12,6 +12,11 @@ const loading = ref(false)
 const form = reactive({ username: 'admin', password: '' })
 
 async function submit() {
+  if (loading.value) return
+  if (!form.username.trim() || !form.password) {
+    ElMessage.warning('请输入账号和密码')
+    return
+  }
   loading.value = true
   try {
     const { data } = await consoleApi.post('/auth/login', form)
@@ -32,15 +37,15 @@ async function submit() {
     <el-card class="login-card" shadow="never">
       <div class="login-head">
         <span class="badge">DATA API</span>
-        <h2>数据服务平台</h2>
+        <h1>数据服务平台</h1>
         <p>统一数据服务管理与开发者门户（MySQL / Elasticsearch）</p>
       </div>
       <el-form :model="form" label-position="top" @submit.prevent="submit">
-        <el-form-item label="账号">
-          <el-input v-model="form.username" placeholder="请输入用户名" size="large" />
+        <el-form-item label="账号" required>
+          <el-input v-model="form.username" placeholder="请输入用户名" autocomplete="username" size="large" />
         </el-form-item>
-        <el-form-item label="密码">
-          <el-input v-model="form.password" type="password" show-password placeholder="请输入密码" size="large" />
+        <el-form-item label="密码" required>
+          <el-input v-model="form.password" type="password" show-password placeholder="请输入密码" autocomplete="current-password" size="large" />
         </el-form-item>
         <el-button type="primary" native-type="submit" :loading="loading" size="large" style="width: 100%; margin-top: 8px">
           登录数据服务平台
@@ -61,6 +66,6 @@ async function submit() {
   display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600;
   color: #1677ff; background: #e6f4ff; border-radius: 4px; margin-bottom: 10px;
 }
-.login-head h2 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+.login-head h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; line-height: 1.4; }
 .login-head p { margin: 0; font-size: 13px; color: var(--el-text-color-secondary); }
 </style>

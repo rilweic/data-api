@@ -390,6 +390,7 @@ onBeforeRouteLeave(() => confirmDiscard())
           :class="{ active: mode === 'edit' && selectedId === ds.id }"
           @click="selectDatasource(ds)"
           @keydown.enter="selectDatasource(ds)"
+          @keydown.space.prevent="selectDatasource(ds)"
         >
           <div class="ds-item-top">
             <span class="ds-name">{{ ds.name }}</span>
@@ -416,7 +417,7 @@ onBeforeRouteLeave(() => confirmDiscard())
               ID #{{ selectedDatasource.id }} · 物理实例 #{{ selectedDatasource.physicalEndpointId }}
             </span>
           </div>
-          <div style="display: flex; gap: 8px">
+          <div class="pane-actions">
             <el-button v-if="mode === 'edit'" :icon="Refresh" :loading="syncing" :disabled="!session.canDevelopCurrentWorkspace" @click="syncMetadata">
               刷新元数据 / Drift 巡检
             </el-button>
@@ -580,9 +581,10 @@ onBeforeRouteLeave(() => confirmDiscard())
   gap: 16px;
   align-items: start;
 }
-.pane-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.pane-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.pane-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pane-title { font-weight: 600; font-size: 15px; }
-.sub-hint { margin-left: 10px; font-size: 12px; color: var(--el-text-color-secondary); }
+.sub-hint { display: block; margin: 4px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
 .item-list { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 220px); overflow-y: auto; }
 .ds-item {
   padding: 12px;
@@ -592,6 +594,7 @@ onBeforeRouteLeave(() => confirmDiscard())
   transition: all 0.15s;
 }
 .ds-item:hover { border-color: #91caff; background: #f8fbff; }
+.ds-item:focus-visible { outline: 2px solid #1677ff; outline-offset: 2px; }
 .ds-item.active { border-color: #1677ff; background: #e6f4ff; }
 .ds-item-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
 .ds-name { font-weight: 600; color: var(--el-text-color-primary); }
@@ -611,4 +614,12 @@ onBeforeRouteLeave(() => confirmDiscard())
 .tag-input-row { display: flex; gap: 8px; }
 .tag-list { display: flex; flex-wrap: wrap; gap: 8px; min-height: 36px; padding: 10px; background: #fafafa; border: 1px dashed #d9d9d9; border-radius: 6px; }
 .empty-hint { font-size: 12px; color: var(--el-text-color-secondary); line-height: 32px; }
+@media (max-width: 720px) {
+  .pane-actions { width: 100%; }
+  .pane-actions .el-button { margin-left: 0; }
+  .database-select, .metadata-filter-row, .metadata-source-row, .tag-input-row { align-items: stretch; flex-wrap: wrap; }
+  .database-select .el-select, .metadata-source-row .el-select, .metadata-filter-row .el-input, .tag-input-row .el-input { flex-basis: 100%; }
+  .item-list { max-height: none; }
+  .ds-item-meta { align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+}
 </style>

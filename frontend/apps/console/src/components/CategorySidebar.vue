@@ -54,6 +54,7 @@ function categoryTitle(category: CategoryNavItem) {
         class="cat-nav-item"
         :class="{ active: allActive ?? selected === '' }"
         :title="`所有接口 (${totalCount})`"
+        :aria-pressed="allActive ?? selected === ''"
         @click="emit('select', '')"
       >
         <el-icon><Grid /></el-icon>
@@ -66,6 +67,7 @@ function categoryTitle(category: CategoryNavItem) {
           class="cat-nav-item"
           :class="{ active: selected === category.name }"
           :title="categoryTitle(category)"
+          :aria-pressed="selected === category.name"
           @click="emit('select', category.name)"
         >
           <span class="cat-icon" :style="{ color: categoryColor(category.name) }">
@@ -131,6 +133,7 @@ function categoryTitle(category: CategoryNavItem) {
   transition: background 0.15s, color 0.15s;
 }
 .cat-collapse-btn:hover { background: #f0f5ff; color: #1677ff; }
+.cat-collapse-btn:focus-visible, .cat-nav-item:focus-visible { outline: 2px solid #1677ff; outline-offset: -2px; }
 .cat-sider-scroll {
   flex: 1;
   min-height: 0;
@@ -148,7 +151,8 @@ function categoryTitle(category: CategoryNavItem) {
 .market-cat-sider.collapsed .cat-divider { display: block; }
 .market-cat-sider.collapsed .cat-section-title,
 .market-cat-sider.collapsed .cat-nav-name,
-.market-cat-sider.collapsed .cat-nav-count { display: none; }
+.market-cat-sider.collapsed .cat-nav-count,
+.market-cat-sider.collapsed .category-management { display: none; }
 .cat-section-title {
   padding: 4px 12px 8px;
   font-size: 12px;
@@ -223,6 +227,8 @@ function categoryTitle(category: CategoryNavItem) {
   }
   .market-cat-sider.collapsed .cat-nav-name,
   .market-cat-sider.collapsed .cat-nav-count { display: inline; }
+  .market-cat-sider.collapsed .category-management { display: block; }
+  .category-management, .cat-nav-row { flex: none; }
   .cat-nav-item.active::before { display: none; }
   .cat-nav-name { flex: none; }
 }

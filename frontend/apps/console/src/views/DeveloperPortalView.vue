@@ -502,6 +502,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="cat-nav-item"
                 :class="{ active: quickFilter === 'OPEN_ONLY' }"
+                :aria-pressed="quickFilter === 'OPEN_ONLY'"
                 title="自动审批接口"
                 @click="selectQuickFilter('OPEN_ONLY')"
               >
@@ -512,6 +513,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="cat-nav-item"
                 :class="{ active: quickFilter === 'SUBSCRIBED_ONLY' }"
+                :aria-pressed="quickFilter === 'SUBSCRIBED_ONLY'"
                 :title="`我已订阅接口 (${subscribedVersionIds.size})`"
                 @click="selectQuickFilter('SUBSCRIBED_ONLY')"
               >
@@ -568,6 +570,7 @@ onBeforeUnmount(() => {
                   tabindex="0"
                   @click="openCatalogDetail(item)"
                   @keydown.enter="openCatalogDetail(item)"
+                  @keydown.space.prevent="openCatalogDetail(item)"
                 >
                   <div class="card-head-row">
                     <span class="card-icon-badge" :style="{ background: `${categoryColor(item.category)}15`, color: categoryColor(item.category) }">
@@ -659,7 +662,7 @@ onBeforeUnmount(() => {
               <template #header>
                 <div class="bar">
                   <span class="pane-title">接口契约与多语言调用示例</span>
-                  <div v-if="currentDoc" style="display: flex; gap: 8px; align-items: center">
+                  <div v-if="currentDoc" class="snippet-actions">
                     <el-radio-group v-model="snippetLang" size="small">
                       <el-radio-button value="curl">curl (Bearer JWT)</el-radio-button>
                       <el-radio-button value="python">Python (HMAC)</el-radio-button>
@@ -795,6 +798,7 @@ onBeforeUnmount(() => {
                 :class="{ active: selectedApp?.id === app.id }"
                 @click="selectApp(app)"
                 @keydown.enter="selectApp(app)"
+                @keydown.space.prevent="selectApp(app)"
               >
                 <div class="list-card-top">
                   <span class="card-name">{{ app.name }}</span>
@@ -937,7 +941,7 @@ onBeforeUnmount(() => {
 .market-layout.cat-collapsed {
   grid-template-columns: 56px minmax(0, 1fr);
 }
-.market-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }.market-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.market-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .market-toolbar-card :deep(.el-card__body) { padding: 14px 16px; }
 .market-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; }
 .market-search-wrap { flex: 1; min-width: 260px; max-width: 540px; }
@@ -1054,7 +1058,7 @@ onBeforeUnmount(() => {
 }
 .footer-stats { display: flex; align-items: center; gap: 10px; }
 .footer-stats strong { color: var(--el-text-color-primary); font-weight: 600; }
-.ws-text { color: #8c8c8c; }
+.ws-text { color: var(--el-text-color-secondary); }
 .detail-link { color: #1677ff; font-weight: 500; }
 
 /* --- Full-Page Detail & Subscribe View --- */
@@ -1064,13 +1068,15 @@ onBeforeUnmount(() => {
 
 .split-workbench { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 16px; align-items: start; }
 .pane-title { font-weight: 600; font-size: 15px; }
-.sub-hint { margin-left: 10px; font-size: 12px; color: var(--el-text-color-secondary); }
+.sub-hint { display: block; margin: 4px 0 0; font-size: 12px; color: var(--el-text-color-secondary); }
 .bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.snippet-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .item-list { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 230px); overflow-y: auto; }
 .list-card {
   padding: 12px; border: 1px solid #edf0f5; border-radius: 8px; cursor: pointer; transition: all 0.15s;
 }
 .list-card:hover { border-color: #91caff; background: #f8fbff; }
+.list-card:focus-visible { outline: 2px solid #1677ff; outline-offset: 2px; }
 .list-card.active { border-color: #1677ff; background: #e6f4ff; }
 .list-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
 .card-name { font-weight: 600; }
@@ -1080,7 +1086,9 @@ onBeforeUnmount(() => {
   margin-bottom: 12px; padding: 12px; background: #f8fbff; border: 1px solid #bae0ff; border-radius: 8px;
 }
 .secret-inline-box { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-.secret-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.secret-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.secret-row > span { min-width: 0; overflow-wrap: anywhere; }
+.secret-row .el-button { flex: none; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .code-box {
   max-height: 280px; overflow: auto; padding: 12px; background: #fafafa;
@@ -1100,6 +1108,10 @@ onBeforeUnmount(() => {
   .market-toolbar { align-items: stretch; }
   .market-card-grid { grid-template-columns: minmax(0, 1fr); }
   .market-card-footer, .secret-row { align-items: flex-start; flex-wrap: wrap; }
+  .market-filters { width: 100%; }
+  .market-filters .el-select { flex: 1; min-width: 108px; }
+  .snippet-actions, .snippet-actions .el-radio-group { width: 100%; }
+  .snippet-actions .el-radio-button { flex: 1; }
   .two-col { grid-template-columns: minmax(0, 1fr); }
   .footer-stats { align-items: flex-start; flex-direction: column; gap: 4px; }
   .code-box { white-space: pre-wrap; word-break: break-word; }

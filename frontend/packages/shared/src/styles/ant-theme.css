@@ -47,8 +47,8 @@
 
   --el-text-color-primary: #1f1f1f;
   --el-text-color-regular: #595959;
-  --el-text-color-secondary: #8c8c8c;
-  --el-text-color-placeholder: #bfbfbf;
+  --el-text-color-secondary: #737373;
+  --el-text-color-placeholder: #8c8c8c;
   --el-text-color-disabled: #bfbfbf;
 
   --el-border-color: #d9d9d9;
@@ -105,6 +105,7 @@ code {
   font-family: 'JetBrains Mono', Menlo, Consolas, monospace;
   background: rgba(0, 0, 0, 0.04);
   border-radius: 4px;
+  overflow-wrap: anywhere;
 }
 
 .el-card {
@@ -177,12 +178,38 @@ code {
 .el-pagination {
   margin-top: 16px;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  row-gap: 8px;
 }
 
-
-[role='button']:focus-visible {
+[role='button']:focus-visible,
+button:focus-visible,
+a:focus-visible {
   outline: 2px solid var(--el-color-primary);
   outline-offset: 2px;
+}
+
+.el-radio-group {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.el-card__header,
+.el-card__body,
+.el-form-item__content,
+.el-descriptions-item__content {
+  min-width: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }
 
 .copy-fallback .el-message-box__message {
@@ -210,22 +237,13 @@ code {
   }
 }
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 @media (max-width: 720px) {
-  .header {
-    padding: 0 12px !important;
-  }
-
-  .brand-name,
-  .page-title,
-  .header .divider,
-  .user .role {
-    display: none !important;
-  }
-
-  .content {
-    padding: 8px !important;
-  }
-
   .create-grid,
   .meta-grid,
   .form-grid,
@@ -234,23 +252,27 @@ code {
     grid-template-columns: minmax(0, 1fr) !important;
   }
 
-  .login-card {
-    width: calc(100vw - 32px) !important;
+  .full-width {
+    grid-column: 1 / -1 !important;
   }
 
   .el-card {
     --el-card-padding: 12px;
   }
-}
 
+  .el-dialog {
+    width: calc(100% - 24px) !important;
+  }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
+  .el-message-box {
+    width: calc(100% - 24px);
+    max-width: 420px;
+  }
 
-@media (max-width: 720px) {
+  .el-pagination {
+    justify-content: flex-start;
+  }
+
   .login-page {
     padding: 16px;
   }
